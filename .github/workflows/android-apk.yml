@@ -1,0 +1,65 @@
+name: Build & Release TurboDM APK
+
+on:
+  push:
+    branches: [ "main" ]
+    tags: [ "v*" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.8'
+
+      - name: Run Unit Tests
+        run: gradle testDebugUnitTest --stacktrace
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --stacktrace
+
+      - name: Stage APK with versioned name
+        run: |
+          TAG="${GITHUB_REF_NAME:-main}"
+          SAFE_TAG="${TAG//\//-}"
+          cp app/build/outputs/apk/debug/app-debug.apk "TurboDM-${SAFE_TAG}-debug.apk"
+          echo "APK_FILE=TurboDM-${SAFE_TAG}-debug.apk" >> "$GITHUB_ENV"
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: turbodm-debug-apk
+          path: ${{ env.APK_FILE }}
+          retention-days: 30
+
+      - name: Publish APK to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: TurboDM ${{ github.ref_name }}
+          body: |
+            Automated build of **TurboDM ${{ github.ref_name }}** — IDM-inspired multi-part download manager and web video grabber for Android.
+
+            - Multi-part segmented downloads (1, 2, 4, 8, or 16 parallel connections) with dynamic work stealing and atomic resume checkpoints
+            - Built-in browser video sniffer (MP4, WebM, MKV, MOV, MP3, M4A, FLAC, HLS `.m3u8`, DASH `.mpd`) with floating **Grab Video** panel
+            - Concurrent HLS engine with quality selector and AES-128 decryption
+            - Live segmented progress bar, connections table, speed limiter presets, and foreground service with `Downloads/TurboDM` export
+
+            All unit tests passed via `gradle testDebugUnitTest`. Install the attached APK on Android 8.0+ (API 26–35).
+          files: ${{ env.APK_FILE }}
