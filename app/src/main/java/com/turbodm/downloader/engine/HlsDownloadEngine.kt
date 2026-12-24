@@ -21,7 +21,6 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -97,7 +96,6 @@ class HlsDownloadEngine(
             }
 
             val keyCache = ConcurrentHashMap<String, ByteArray>()
-            val queue = ConcurrentLinkedQueue(media.segments)
             val completedCount = AtomicInteger(0)
             val totalDownloadedBytes = AtomicLong(0L)
 
@@ -110,16 +108,91 @@ class HlsDownloadEngine(
                 }
             }
 
-            val workerStates = (1..workerCount).map { idx ->
-                DownloadSegment(
-                    id = idx,
-                    startByte = 0L,
-                    endByte = 0L,
-                    status = SegmentStatus.CONNECTING,
-                    statusMessage = "Starting..."
+            // Partition chunks into N contiguous ranges (Part 1 = chunks 0..k, Part 2 = k..2k, ..., Part N)
+            // so all parts download simultaneously side-by-side just like Windows IDM!
+            val partLock = Any()
+            data class HlsPart(
+                val id: Int,
+                val startChunk: Int,
+                var endChunk: Int, // inclusive; may shrink when an idle worker steals tail chunks
+                var nextChunk: Int,
+                var completedInPart: Int = 0,
+                var bytesInPart: Long = 0L,
+                var speedBytesPerSec: Long = 0L,
+                var status: SegmentStatus = SegmentStatus.CONNECTING,
+                var message: String = "Connecting..."
+            ) {
+                fun toSegment(): DownloadSegment {
+                    val span = (endChunk - startChunk + 1).coerceAtLeast(1)
+                    val pct = if (status == SegmentStatus.COMPLETED) 1f
+                    else (completedInPart.toFloat() / span.toFloat()).coerceIn(0f, 1f)
+                    return DownloadSegment(
+                        id = id,
+                        startByte = startChunk.toLong(),
+                        endByte = endChunk.toLong(),
+                        downloadedBytes = bytesInPart,
+                        status = status,
+                        statusMessage = message,
+                        speedBytesPerSec = speedBytesPerSec,
+                        progressOverride = pct
+                    )
+                }
+            }
+
+            val chunksPerPart = totalSegments / workerCount
+            val parts = (0 until workerCount).map { idx ->
+                val start = idx * chunksPerPart
+                val end = if (idx == workerCount - 1) totalSegments - 1 else start + chunksPerPart - 1
+                var doneHere = 0
+                var bytesHere = 0L
+                for (c in start..end) {
+                    val f = segmentFile(tempDir, c)
+                    if (f.exists() && f.length() > 0L) {
+                        doneHere++
+                        bytesHere += f.length()
+                    }
+                }
+                HlsPart(
+                    id = idx + 1,
+                    startChunk = start,
+                    endChunk = end,
+                    nextChunk = start,
+                    completedInPart = doneHere,
+                    bytesInPart = bytesHere,
+                    status = if (doneHere >= (end - start + 1)) SegmentStatus.COMPLETED else SegmentStatus.CONNECTING,
+                    message = if (doneHere >= (end - start + 1)) "Completed" else "Connecting..."
                 )
             }.toMutableList()
-            val workerLock = Any()
+
+            fun snapshotSegments(): List<DownloadSegment> = synchronized(partLock) {
+                parts.map { it.toSegment() }
+            }
+
+            fun claimNextChunk(part: HlsPart): Int? = synchronized(partLock) {
+                // First take next unfinished chunk from this worker's own range.
+                while (part.nextChunk <= part.endChunk) {
+                    val candidate = part.nextChunk++
+                    val f = segmentFile(tempDir, candidate)
+                    if (!f.exists() || f.length() == 0L) {
+                        return@synchronized candidate
+                    }
+                }
+                // Work stealing: split the largest remaining unfinished range in half!
+                val donor = parts
+                    .filter { it.id != part.id && (it.endChunk - it.nextChunk + 1) >= 2 }
+                    .maxByOrNull { it.endChunk - it.nextChunk + 1 }
+                    ?: return@synchronized null
+
+                val remaining = donor.endChunk - donor.nextChunk + 1
+                val newDonorEnd = donor.nextChunk + (remaining / 2) - 1
+                val stolenStart = newDonorEnd + 1
+                val stolenEnd = donor.endChunk
+                donor.endChunk = newDonorEnd
+
+                part.nextChunk = stolenStart + 1
+                part.endChunk = stolenEnd
+                return@synchronized stolenStart
+            }
 
             task = task.copy(
                 finalUrl = playlistUrl,
@@ -130,7 +203,7 @@ class HlsDownloadEngine(
                 hlsTotalSegments = totalSegments,
                 hlsCompletedSegments = completedCount.get(),
                 downloadedBytes = totalDownloadedBytes.get(),
-                segments = synchronized(workerLock) { workerStates.toList() }
+                segments = snapshotSegments()
             )
             onProgress(task)
 
@@ -142,7 +215,7 @@ class HlsDownloadEngine(
                 var lastTime = System.nanoTime()
                 var ewmaSpeed = 0.0
                 while (isActive) {
-                    delay(250L)
+                    delay(220L)
                     val now = System.nanoTime()
                     val curBytes = totalDownloadedBytes.get()
                     val dt = (now - lastTime) / 1_000_000_000.0
@@ -156,7 +229,7 @@ class HlsDownloadEngine(
                         downloadedBytes = curBytes,
                         hlsCompletedSegments = completedCount.get(),
                         speedBytesPerSec = ewmaSpeed.toLong().coerceAtLeast(0L),
-                        segments = synchronized(workerLock) { workerStates.toList() },
+                        segments = snapshotSegments(),
                         status = DownloadStatus.DOWNLOADING
                     )
                     onProgress(task)
@@ -164,20 +237,19 @@ class HlsDownloadEngine(
             }
 
             try {
-                val jobs = (0 until workerCount).map { workerIdx ->
+                val jobs = parts.map { part ->
                     async(Dispatchers.IO) {
+                        var windowBytes = 0L
+                        var windowStart = System.nanoTime()
                         while (isActive && fatalError.get() == null) {
-                            val seg = queue.poll() ?: break
+                            val chunkIdx = claimNextChunk(part) ?: break
+                            val seg = media.segments[chunkIdx]
                             val outFile = segmentFile(tempDir, seg.index)
-                            if (outFile.exists() && outFile.length() > 0L) {
-                                continue
-                            }
+                            if (outFile.exists() && outFile.length() > 0L) continue
 
-                            synchronized(workerLock) {
-                                workerStates[workerIdx] = workerStates[workerIdx].copy(
-                                    status = SegmentStatus.RECEIVING,
-                                    statusMessage = "Chunk ${seg.index + 1}/$totalSegments"
-                                )
+                            synchronized(partLock) {
+                                part.status = SegmentStatus.RECEIVING
+                                part.message = "Chunk ${chunkIdx + 1}/$totalSegments"
                             }
 
                             try {
@@ -190,34 +262,37 @@ class HlsDownloadEngine(
                                 }
                                 totalDownloadedBytes.addAndGet(data.size.toLong())
                                 completedCount.incrementAndGet()
-                                synchronized(workerLock) {
-                                    workerStates[workerIdx] = workerStates[workerIdx].copy(
-                                        downloadedBytes = workerStates[workerIdx].downloadedBytes + data.size.toLong(),
-                                        status = SegmentStatus.RECEIVING,
-                                        statusMessage = "Done chunk ${seg.index + 1}"
-                                    )
+                                windowBytes += data.size.toLong()
+                                val dt = (System.nanoTime() - windowStart) / 1_000_000_000.0
+                                synchronized(partLock) {
+                                    part.bytesInPart += data.size.toLong()
+                                    part.completedInPart++
+                                    if (dt >= 0.25) {
+                                        part.speedBytesPerSec = (windowBytes / dt).toLong()
+                                        windowBytes = 0L
+                                        windowStart = System.nanoTime()
+                                    }
+                                    part.status = SegmentStatus.RECEIVING
+                                    part.message = "Part #${part.id}: chunk ${chunkIdx + 1}/$totalSegments"
                                 }
                                 taskLimiter.acquire(data.size)
                                 globalSpeedLimiter?.acquire(data.size)
                             } catch (ce: CancellationException) {
                                 throw ce
                             } catch (t: Throwable) {
-                                synchronized(workerLock) {
-                                    workerStates[workerIdx] = workerStates[workerIdx].copy(
-                                        status = SegmentStatus.ERROR,
-                                        statusMessage = t.message ?: "Error"
-                                    )
+                                synchronized(partLock) {
+                                    part.status = SegmentStatus.ERROR
+                                    part.message = t.message ?: "Error"
+                                    part.speedBytesPerSec = 0L
                                 }
                                 fatalError.compareAndSet(null, t)
                             }
                         }
-                        synchronized(workerLock) {
-                            if (workerStates[workerIdx].status != SegmentStatus.ERROR) {
-                                workerStates[workerIdx] = workerStates[workerIdx].copy(
-                                    status = SegmentStatus.COMPLETED,
-                                    statusMessage = "Completed",
-                                    speedBytesPerSec = 0L
-                                )
+                        synchronized(partLock) {
+                            if (part.status != SegmentStatus.ERROR) {
+                                part.status = SegmentStatus.COMPLETED
+                                part.message = "Completed"
+                                part.speedBytesPerSec = 0L
                             }
                         }
                     }
@@ -235,7 +310,7 @@ class HlsDownloadEngine(
                     hlsCompletedSegments = completedCount.get(),
                     speedBytesPerSec = 0L,
                     errorMessage = err.message ?: "HLS download failed",
-                    segments = synchronized(workerLock) { workerStates.toList() }
+                    segments = snapshotSegments()
                 )
                 onProgress(failed)
                 return@coroutineScope failed
@@ -298,10 +373,13 @@ class HlsDownloadEngine(
                 speedBytesPerSec = 0L,
                 errorMessage = null,
                 completedAt = System.currentTimeMillis(),
-                segments = synchronized(workerLock) {
-                    workerStates.map {
-                        it.copy(status = SegmentStatus.COMPLETED, statusMessage = "Merged", speedBytesPerSec = 0L)
-                    }
+                segments = snapshotSegments().map {
+                    it.copy(
+                        status = SegmentStatus.COMPLETED,
+                        statusMessage = "Merged",
+                        speedBytesPerSec = 0L,
+                        progressOverride = 1f
+                    )
                 }
             )
             onProgress(completed)

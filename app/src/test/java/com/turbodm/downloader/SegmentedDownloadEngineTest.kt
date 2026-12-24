@@ -247,6 +247,63 @@ class SegmentedDownloadEngineTest {
     }
 
     @Test
+    fun segmentedDownload_runsPartsSimultaneouslyInParallel() = runTest {
+        val inFlight = AtomicInteger(0)
+        val peakInFlight = AtomicInteger(0)
+        val slowServer = MiniHttpServer { method, _, headers ->
+            val baseHeaders = mutableMapOf(
+                "Accept-Ranges" to "bytes",
+                "Content-Type" to "video/mp4"
+            )
+            if (method == "HEAD") {
+                baseHeaders["Content-Length"] = payload.size.toString()
+                MiniResponse(200, "OK", baseHeaders, ByteArray(0))
+            } else {
+                val active = inFlight.incrementAndGet()
+                peakInFlight.accumulateAndGet(active, Math::max)
+                try {
+                    Thread.sleep(150)
+                    val range = headers["range"]
+                    val spec = range!!.removePrefix("bytes=").split("-")
+                    val start = spec[0].toInt()
+                    val end = spec[1].toInt().coerceAtMost(payload.lastIndex)
+                    baseHeaders["Content-Range"] = "bytes $start-$end/${payload.size}"
+                    MiniResponse(206, "Partial Content", baseHeaders, payload.copyOfRange(start, end + 1))
+                } finally {
+                    inFlight.decrementAndGet()
+                }
+            }
+        }
+        val slowPort = slowServer.start()
+        try {
+            val dispatcher = okhttp3.Dispatcher().apply {
+                maxRequests = 128
+                maxRequestsPerHost = 32
+            }
+            val parallelClient = OkHttpClient.Builder()
+                .dispatcher(dispatcher)
+                .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+                .build()
+            val engine = SegmentedDownloadEngine(parallelClient)
+            val task = DownloadTask(
+                url = "http://127.0.0.1:$slowPort/parallel.mp4",
+                fileName = "parallel.mp4",
+                saveDir = tempDir.absolutePath,
+                maxConnections = 8
+            )
+            val result = engine.download(task) {}
+            assertEquals(DownloadStatus.COMPLETED, result.status)
+            assertTrue(
+                "Expected >= 4 simultaneous parallel connections, got peak=${peakInFlight.get()}",
+                peakInFlight.get() >= 4
+            )
+            assertEquals(sha256(payload), sha256(File(result.saveDir, result.fileName).readBytes()))
+        } finally {
+            slowServer.stop()
+        }
+    }
+
+    @Test
     fun taskRepository_persistsSegmentsAndNormalizesInFlightStatusToPaused() {
         val store = File(tempDir, "queue.json")
         val repo = TaskRepository(store)

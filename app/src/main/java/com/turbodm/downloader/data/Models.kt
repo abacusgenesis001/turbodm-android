@@ -56,7 +56,8 @@ data class DownloadSegment(
     val downloadedBytes: Long = 0L,
     val status: SegmentStatus = SegmentStatus.IDLE,
     val statusMessage: String = "Queued",
-    val speedBytesPerSec: Long = 0L
+    val speedBytesPerSec: Long = 0L,
+    val progressOverride: Float = -1f
 ) {
     val totalBytes: Long
         get() = if (endByte >= startByte) endByte - startByte + 1L else -1L
@@ -68,7 +69,11 @@ data class DownloadSegment(
         get() = if (endByte >= startByte) (endByte - currentOffset + 1L).coerceAtLeast(0L) else -1L
 
     val progress: Float
-        get() = if (totalBytes > 0L) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+        get() = when {
+            progressOverride >= 0f -> progressOverride.coerceIn(0f, 1f)
+            totalBytes > 0L -> (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+            else -> 0f
+        }
 }
 
 data class DownloadTask(

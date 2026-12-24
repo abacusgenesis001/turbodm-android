@@ -140,6 +140,31 @@ class TurboDownloadManager(
                 }
             } else {
                 val probed = runCatching { probe.probe(media.url, media.headers) }.getOrNull()
+                if (probed != null) {
+                    val mime = probed.mimeType.lowercase()
+                    val isObviouslyNotDownloadable = mime.startsWith("text/html") ||
+                        mime.startsWith("text/css") ||
+                        mime.startsWith("image/") ||
+                        mime.contains("javascript")
+                    if (isObviouslyNotDownloadable && media.url.substringBefore('?').substringAfterLast('/').none { it == '.' }) {
+                        _detectedMedia.value = _detectedMedia.value.filterNot { it.url == media.url }
+                        return
+                    }
+                    if (probed.isHls) {
+                        val info = probeHlsInfo(probed.finalUrl, media.headers)
+                        updateDetectedMedia(media.url) { cur ->
+                            cur.copy(
+                                mediaType = MediaType.HLS_MASTER,
+                                mimeType = "application/vnd.apple.mpegurl",
+                                estimatedSize = info?.estimatedBytes ?: cur.estimatedSize,
+                                resolution = info?.resolution ?: cur.resolution,
+                                durationSec = info?.durationSec ?: cur.durationSec,
+                                sizeChecking = false
+                            )
+                        }
+                        return
+                    }
+                }
                 updateDetectedMedia(media.url) { cur ->
                     if (probed == null) {
                         cur.copy(sizeChecking = false)

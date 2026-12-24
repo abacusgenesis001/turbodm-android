@@ -321,9 +321,14 @@ class SegmentedDownloadEngine(
                     if (attempt == 1) "Connecting..." else "Retrying ($attempt/$MAX_RETRIES)..."
                 )
 
-                val reqBuilder = Request.Builder().url(url)
+                val reqBuilder = Request.Builder()
+                    .url(url)
+                    .header("Accept-Encoding", "identity")
                 headers.forEach { (k, v) ->
-                    if (k.isNotBlank() && v.isNotBlank() && !k.equals("Range", ignoreCase = true)) {
+                    if (k.isNotBlank() && v.isNotBlank() &&
+                        !k.equals("Range", ignoreCase = true) &&
+                        !k.equals("Accept-Encoding", ignoreCase = true)
+                    ) {
                         reqBuilder.header(k, v)
                     }
                 }

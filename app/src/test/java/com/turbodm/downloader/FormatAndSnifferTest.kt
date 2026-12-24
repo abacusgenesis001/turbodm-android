@@ -94,4 +94,44 @@ class FormatAndSnifferTest {
         assertNull(MediaSniffer.inspect("https://popads.net/pop.mp4"))
         assertNull(MediaSniffer.inspect("https://cdn.example.org/hls/seg_00012.ts"))
     }
+
+    @Test
+    fun mediaSniffer_detectsDisguisedHlsAndHonorsAllowlist() {
+        // Disguised HLS manifest served as .jpg or .txt or extensionless URL
+        val disguisedJpg = MediaSniffer.inspect(
+            url = "https://stream.example.org/hls/master.jpg?token=abc",
+            mimeType = "application/vnd.apple.mpegurl",
+            pageTitle = "Movie Night",
+            allowDisguised = true
+        )
+        assertNotNull(disguisedJpg)
+        assertEquals(MediaType.HLS_MASTER, disguisedJpg?.mediaType)
+        assertEquals("Movie Night.mp4", disguisedJpg?.fileName)
+
+        val extensionless = MediaSniffer.inspect(
+            url = "https://player.example.org/playback?id=991",
+            mimeType = "video/mp4",
+            pageTitle = "Documentary HD",
+            allowDisguised = true
+        )
+        assertNotNull(extensionless)
+        assertEquals(MediaType.VIDEO, extensionless?.mediaType)
+        assertEquals("Documentary HD.mp4", extensionless?.fileName)
+
+        // When AdBlock is disabled or site is allowlisted, sniffer must NOT silently drop the stream.
+        assertNotNull(
+            MediaSniffer.inspect(
+                url = "https://doubleclick.net/ad/video.mp4",
+                checkAdBlock = false
+            )
+        )
+        assertNotNull(
+            MediaSniffer.inspect(
+                url = "https://popads.net/movie.mp4",
+                sourcePageUrl = "https://trusted.example/watch/1",
+                checkAdBlock = true,
+                allowlist = setOf("trusted.example")
+            )
+        )
+    }
 }

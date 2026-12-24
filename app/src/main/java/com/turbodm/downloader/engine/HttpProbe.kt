@@ -117,9 +117,14 @@ class HttpProbe(private val client: OkHttpClient) {
     }
 
     private fun buildRequest(url: String, headers: Map<String, String>): Request.Builder {
-        val builder = Request.Builder().url(url)
+        val builder = Request.Builder()
+            .url(url)
+            .header("Accept-Encoding", "identity")
         headers.forEach { (k, v) ->
-            if (k.isNotBlank() && v.isNotBlank() && !k.equals("Range", ignoreCase = true)) {
+            if (k.isNotBlank() && v.isNotBlank() &&
+                !k.equals("Range", ignoreCase = true) &&
+                !k.equals("Accept-Encoding", ignoreCase = true)
+            ) {
                 builder.header(k, v)
             }
         }

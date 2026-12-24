@@ -8,6 +8,8 @@ import java.util.Locale
 /**
  * Universal IDM-style web resource sniffer detecting:
  * - Videos & streams (MP4, WebM, MKV, MOV, AVI, FLV, 3GP, M4V, HLS .m3u8, DASH .mpd)
+ * - Disguised / extensionless HLS playlists (`#EXTM3U` body peek or `application/vnd.apple.mpegurl`)
+ * - Extensionless playback streams detected via `Sec-Fetch-Dest: video`/`audio` or `Range: bytes=`
  * - Audio files (MP3, M4A, AAC, FLAC, WAV, OGG, OPUS, WMA)
  * - Executables & installers (APK, XAPK, APKS, EXE, MSI, DMG, PKG, DEB, RPM, AppImage)
  * - Documents & eBooks (PDF, DOC/DOCX, XLS/XLSX, PPT/PPTX, ODT/ODS, EPUB, MOBI, RTF, CSV, TXT)
@@ -75,7 +77,10 @@ object MediaSniffer {
         estimatedSize: Long = -1L,
         resolution: String? = null,
         suggestedFileName: String? = null,
-        forceDownload: Boolean = false
+        forceDownload: Boolean = false,
+        allowDisguised: Boolean = false,
+        checkAdBlock: Boolean = true,
+        allowlist: Set<String> = emptySet()
     ): DetectedMedia? {
         val trimmed = url.trim()
         if (!trimmed.startsWith("http://", ignoreCase = true) &&
@@ -84,20 +89,28 @@ object MediaSniffer {
             return null
         }
 
-        // Skip known ad/tracker URLs completely so ad videos never clutter the grabber list.
-        if (AdBlocker.shouldBlockRequest(trimmed, pageUrl = null, enabled = true)) {
+        // Honor the user's live AdBlock toggle and per-site allowlist (no longer hardcoded!).
+        if (checkAdBlock && AdBlocker.shouldBlockRequest(
+                requestUrl = trimmed,
+                pageUrl = sourcePageUrl,
+                enabled = true,
+                allowlist = allowlist
+            )
+        ) {
             return null
         }
 
         val lowerUrl = trimmed.lowercase(Locale.US)
         val pathOnly = lowerUrl.substringBefore('?').substringBefore('#')
-        val ext = pathOnly.substringAfterLast('.', "").takeIf { it != pathOnly }.orEmpty()
+        val lastSegment = pathOnly.substringAfterLast('/')
+        val ext = lastSegment.substringAfterLast('.', "").takeIf { it != lastSegment }.orEmpty()
 
         // Skip individual tiny HLS .ts chunks when the playlist itself is captured.
         if (ext == "ts" && (lowerUrl.contains("seg") || lowerUrl.contains("chunk") || lowerUrl.contains("frag"))) {
             return null
         }
-        if (!forceDownload && ext in IGNORED_EXTS) return null
+        // Only skip IGNORED_EXTS when we don't have positive MIME/#EXTM3U/Sec-Fetch-Dest proof!
+        if (!forceDownload && !allowDisguised && ext in IGNORED_EXTS) return null
 
         val cleanMime = mimeType?.substringBefore(';')?.trim()?.lowercase(Locale.US).orEmpty()
 
@@ -166,6 +179,10 @@ object MediaSniffer {
                 val suffix = if (!resolution.isNullOrBlank()) "_$resolution" else ""
                 "$base$suffix.mp4"
             }
+            detectedType == MediaType.VIDEO && (inferredName.startsWith("file_") || ext in IGNORED_EXTS || ext.isBlank()) -> {
+                val base = FormatUtils.sanitizeFileName(cleanPageTitle ?: inferredName.substringBeforeLast('.'))
+                "$base.mp4"
+            }
             cleanPageTitle != null && inferredName.startsWith("file_") -> {
                 val fExt = inferredName.substringAfterLast('.', "bin")
                 FormatUtils.sanitizeFileName("$cleanPageTitle.$fExt")
@@ -207,10 +224,12 @@ object MediaSniffer {
     }
 
     /**
-     * JavaScript injected into the built-in browser to catch:
-     * - HTML5 `<video>`, `<audio>`, and `<source>` elements (with specific page/element titles)
-     * - `<a href>` downloadable links (videos, audio, executables, documents, archives) and `<a download>`
-     * - Dynamically loaded `fetch()` / `XMLHttpRequest` media & file URLs
+     * IDM-style document-start sniffer injected into EVERY frame including cross-origin `<iframe>`
+     * players via `WebViewCompat.addDocumentStartJavaScript(..., setOf("*"))`:
+     * - Hooks HTML5 `<video>`, `<audio>`, `<source>`, `<a href>` / `<a download>`
+     * - Hooks `fetch()` responses (Content-Type, Content-Disposition, AND `#EXTM3U` body peek!)
+     * - Hooks `XMLHttpRequest` responses (`readystatechange` headers + `#EXTM3U` text peek!)
+     * - Forwards the iframe's actual `window.location.href` as `Referer` for CDN requests!
      */
     const val INJECTED_SNIFFER_JS = """
         (function() {
@@ -221,6 +240,7 @@ object MediaSniffer {
             window.__turboDmSnifferInstalled = true;
 
             var downloadExtRe = /\.(mp4|webm|mkv|mov|avi|flv|wmv|m4v|3gp|mp3|m4a|aac|flac|ogg|opus|wav|wma|m3u8|mpd|apk|xapk|apks|aab|exe|msi|dmg|pkg|deb|rpm|appimage|pdf|docx?|xlsx?|pptx?|odt|ods|odp|epub|mobi|rtf|csv|zip|rar|7z|tar|gz|bz2|xz|tgz|iso|img)(\?|#|$)/i;
+            var skipPeekRe = /\.(png|jpe?g|gif|webp|svg|ico|woff2?|ttf|otf|css|js|mjs)(\?|#|$)/i;
             var seen = {};
 
             function bestTitle(el) {
@@ -239,34 +259,52 @@ object MediaSniffer {
                 }
             }
 
-            function report(url, mime, title, forcedName) {
+            function report(url, mime, title, forcedName, allowDisguised) {
                 if (!url || typeof url !== 'string') return;
                 if (url.startsWith('blob:') || url.startsWith('data:') || url.startsWith('javascript:')) return;
                 try {
                     var abs = new URL(url, window.location.href).href;
-                    if (seen[abs]) return;
-                    seen[abs] = true;
-                    if (window.TurboDMBridge && window.TurboDMBridge.onMediaFound) {
-                        window.TurboDMBridge.onMediaFound(abs, mime || '', title || bestTitle(null), forcedName || '');
+                    var key = abs + '|' + (allowDisguised ? '1' : '0');
+                    if (seen[key]) return;
+                    seen[key] = true;
+                    if (window.TurboDMBridge) {
+                        if (window.TurboDMBridge.onMediaFoundEx) {
+                            window.TurboDMBridge.onMediaFoundEx(
+                                abs,
+                                mime || '',
+                                title || bestTitle(null),
+                                forcedName || '',
+                                window.location.href || '',
+                                !!allowDisguised
+                            );
+                        } else if (window.TurboDMBridge.onMediaFound) {
+                            window.TurboDMBridge.onMediaFound(abs, mime || '', title || bestTitle(null), forcedName || '');
+                        }
                     }
                 } catch (e) {}
             }
 
+            function isMediaMime(ct, cd) {
+                return /^(video|audio)\//i.test(ct) ||
+                    /mpegurl|dash\+xml|pdf|android\.package-archive|msdownload|x-msi|diskimage|debian|zip|rar|7z/i.test(ct) ||
+                    /attachment/i.test(cd);
+            }
+
             window.__turboDmScanDom = function() {
                 try {
-                    // 1. HTML5 media players
+                    // 1. HTML5 media players (including inside embedded iframes)
                     var media = document.querySelectorAll('video, audio');
                     media.forEach(function(el) {
                         var t = bestTitle(el);
                         var m = el.tagName === 'AUDIO' ? 'audio/mpeg' : 'video/mp4';
-                        if (el.currentSrc) report(el.currentSrc, m, t, '');
-                        if (el.src) report(el.src, m, t, '');
+                        if (el.currentSrc) report(el.currentSrc, m, t, '', true);
+                        if (el.src) report(el.src, m, t, '', true);
                         el.querySelectorAll('source').forEach(function(s) {
-                            if (s.src) report(s.src, s.type || '', t, '');
+                            if (s.src) report(s.src, s.type || m, t, '', true);
                         });
                     });
 
-                    // 2. Download links for audio, executables, documents, archives, and videos
+                    // 2. Download links for videos, audio, executables, documents, archives
                     var links = document.querySelectorAll('a[href]');
                     for (var i = 0; i < links.length && i < 600; i++) {
                         var a = links[i];
@@ -274,30 +312,41 @@ object MediaSniffer {
                         var dlAttr = a.getAttribute('download');
                         if (dlAttr !== null || downloadExtRe.test(href)) {
                             var label = (a.getAttribute('title') || a.textContent || '').trim().slice(0, 90);
-                            report(href, '', label || bestTitle(a), dlAttr || '');
+                            report(href, '', label || bestTitle(a), dlAttr || '', dlAttr !== null);
                         }
                     }
                 } catch (e) {}
             };
 
-            // 3. Hook fetch()
+            // 3. Hook fetch() — inspect response headers AND peek text bodies for #EXTM3U!
             var origFetch = window.fetch;
             if (origFetch) {
                 window.fetch = function(resource, init) {
+                    var reqUrl = '';
                     try {
-                        var reqUrl = (typeof resource === 'string') ? resource : (resource && resource.url);
+                        reqUrl = (typeof resource === 'string') ? resource : (resource && resource.url) || '';
                         if (reqUrl && downloadExtRe.test(reqUrl)) {
-                            report(reqUrl, '', bestTitle(null), '');
+                            report(reqUrl, '', bestTitle(null), '', false);
                         }
                     } catch (e) {}
                     return origFetch.apply(this, arguments).then(function(resp) {
                         try {
+                            var finalUrl = resp.url || reqUrl;
                             var ct = (resp.headers && resp.headers.get('content-type')) || '';
                             var cd = (resp.headers && resp.headers.get('content-disposition')) || '';
-                            if (/^(video|audio)\//i.test(ct) ||
-                                /mpegurl|dash\+xml|pdf|android\.package-archive|msdownload|x-msi|diskimage|debian|zip|rar|7z|octet-stream/i.test(ct) ||
-                                /attachment/i.test(cd)) {
-                                report(resp.url || '', ct, bestTitle(null), '');
+                            if (isMediaMime(ct, cd)) {
+                                report(finalUrl, ct, bestTitle(null), '', true);
+                            } else if (finalUrl && !skipPeekRe.test(finalUrl)) {
+                                // Peek disguised/extensionless HLS playlists starting with #EXTM3U
+                                var cl = parseInt((resp.headers && resp.headers.get('content-length')) || '0', 10);
+                                var smallEnough = isNaN(cl) || cl === 0 || cl < 2000000;
+                                if (smallEnough && resp.clone) {
+                                    resp.clone().text().then(function(txt) {
+                                        if (txt && txt.trimStart().indexOf('#EXTM3U') === 0) {
+                                            report(finalUrl, 'application/vnd.apple.mpegurl', bestTitle(null), '', true);
+                                        }
+                                    }).catch(function() {});
+                                }
                             }
                         } catch (e) {}
                         return resp;
@@ -305,25 +354,53 @@ object MediaSniffer {
                 };
             }
 
-            // 4. Hook XMLHttpRequest.open()
+            // 4. Hook XMLHttpRequest — inspect response headers AND responseText for #EXTM3U!
             var origOpen = XMLHttpRequest.prototype.open;
+            var origSend = XMLHttpRequest.prototype.send;
             XMLHttpRequest.prototype.open = function(method, url) {
                 try {
-                    if (url && typeof url === 'string' && downloadExtRe.test(url)) {
-                        report(url, '', bestTitle(null), '');
+                    this.__turboDmUrl = (typeof url === 'string') ? url : String(url || '');
+                    if (this.__turboDmUrl && downloadExtRe.test(this.__turboDmUrl)) {
+                        report(this.__turboDmUrl, '', bestTitle(null), '', false);
                     }
                 } catch (e) {}
                 return origOpen.apply(this, arguments);
             };
+            XMLHttpRequest.prototype.send = function() {
+                var xhr = this;
+                try {
+                    xhr.addEventListener('readystatechange', function() {
+                        if (xhr.readyState !== 4 || xhr.status < 200 || xhr.status >= 300) return;
+                        try {
+                            var finalUrl = xhr.responseURL || xhr.__turboDmUrl || '';
+                            var ct = xhr.getResponseHeader('content-type') || '';
+                            var cd = xhr.getResponseHeader('content-disposition') || '';
+                            if (isMediaMime(ct, cd)) {
+                                report(finalUrl, ct, bestTitle(null), '', true);
+                            } else if ((xhr.responseType === '' || xhr.responseType === 'text') && finalUrl) {
+                                var sample = (xhr.responseText || '').slice(0, 64).trimStart();
+                                if (sample.indexOf('#EXTM3U') === 0) {
+                                    report(finalUrl, 'application/vnd.apple.mpegurl', bestTitle(null), '', true);
+                                }
+                            }
+                        } catch (e) {}
+                    });
+                } catch (e) {}
+                return origSend.apply(this, arguments);
+            };
 
-            window.__turboDmScanDom();
+            if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', window.__turboDmScanDom);
+            } else {
+                window.__turboDmScanDom();
+            }
             var observer = new MutationObserver(function() {
                 window.__turboDmScanDom();
             });
             if (document.documentElement) {
                 observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'href'] });
             }
-            setInterval(window.__turboDmScanDom, 2500);
+            setInterval(window.__turboDmScanDom, 2000);
         })();
     """
 

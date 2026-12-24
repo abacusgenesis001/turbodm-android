@@ -250,11 +250,12 @@ fun BrowserScreen(
         mime: String? = null,
         title: String? = null,
         forcedFileName: String? = null,
-        pageUrl: String? = null
+        pageUrl: String? = null,
+        allowDisguised: Boolean = false
     ) {
         if (!latestSettings.autoSniffer) return
         val tab = tabs.firstOrNull { it.id == tabId }
-        val ref = pageUrl ?: tab?.url
+        val ref = pageUrl?.takeIf { it.startsWith("http") } ?: tab?.url
         val headers = buildHeadersFor(url, ref)
         val detected = MediaSniffer.inspect(
             url = url,
@@ -263,7 +264,10 @@ fun BrowserScreen(
             sourcePageUrl = ref,
             headers = headers,
             suggestedFileName = forcedFileName?.takeIf { it.isNotBlank() },
-            forceDownload = !forcedFileName.isNullOrBlank()
+            forceDownload = !forcedFileName.isNullOrBlank(),
+            allowDisguised = allowDisguised,
+            checkAdBlock = latestSettings.adBlockEnabled,
+            allowlist = latestSettings.adBlockAllowlist
         )
         if (detected != null) {
             mainHandler.post { onMediaDetected(detected) }
@@ -346,12 +350,20 @@ fun BrowserScreen(
                 findTotalMatches = numberOfMatches
             }
 
-            // Document-start Opera/uBOL scriptlets run BEFORE any page script can hijack clicks or pop-unders.
+            // Document-start Opera/uBOL scriptlets AND cross-origin iframe video sniffer run
+            // BEFORE any page/player script executes (matching desktop IDM's all-frames hook!).
             if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                 runCatching {
                     WebViewCompat.addDocumentStartJavaScript(
                         this,
                         AdBlockScriptlets.DOCUMENT_START_JS,
+                        setOf("*")
+                    )
+                }
+                runCatching {
+                    WebViewCompat.addDocumentStartJavaScript(
+                        this,
+                        MediaSniffer.INJECTED_SNIFFER_JS,
                         setOf("*")
                     )
                 }
@@ -362,6 +374,26 @@ fun BrowserScreen(
                     @JavascriptInterface
                     fun onMediaFound(url: String, mime: String, title: String, forcedName: String) {
                         reportIfDownloadable(tabId, url, mime, title, forcedName)
+                    }
+
+                    @JavascriptInterface
+                    fun onMediaFoundEx(
+                        url: String,
+                        mime: String,
+                        title: String,
+                        forcedName: String,
+                        frameUrl: String,
+                        allowDisguised: Boolean
+                    ) {
+                        reportIfDownloadable(
+                            tabId = tabId,
+                            url = url,
+                            mime = mime,
+                            title = title,
+                            forcedFileName = forcedName,
+                            pageUrl = frameUrl.ifBlank { null },
+                            allowDisguised = allowDisguised
+                        )
                     }
 
                     @JavascriptInterface
@@ -580,13 +612,28 @@ fun BrowserScreen(
                         return AdBlocker.emptyBlockedResponse(reqUrl)
                     }
 
-                    // Layer 2: Universal sniffer for videos, HLS, audio, executables, docs, archives.
+                    // Layer 2: IDM-style universal sniffer checking extensions, Sec-Fetch-Dest, Accept, and Range playback headers.
+                    val rangeHeader = (reqHeaders["Range"] ?: reqHeaders["range"]).orEmpty()
+                    val isRangePlayback = rangeHeader.startsWith("bytes=", ignoreCase = true)
+                    val isNonMediaAsset = pathLower.endsWith(".js") || pathLower.endsWith(".mjs") ||
+                        pathLower.endsWith(".css") || pathLower.endsWith(".woff") || pathLower.endsWith(".woff2") ||
+                        pathLower.endsWith(".png") || pathLower.endsWith(".jpg") || pathLower.endsWith(".jpeg") ||
+                        pathLower.endsWith(".webp") || pathLower.endsWith(".gif") || pathLower.endsWith(".svg")
+
                     val hintMime = when {
-                        accept.contains("video/") -> "video/mp4"
-                        accept.contains("audio/") -> "audio/mpeg"
+                        secDest == "video" || accept.contains("video/") -> "video/mp4"
+                        secDest == "audio" || accept.contains("audio/") -> "audio/mpeg"
+                        isRangePlayback && !isNonMediaAsset -> "video/mp4"
                         else -> null
                     }
-                    reportIfDownloadable(tabId, reqUrl, mime = hintMime, pageUrl = effectivePageUrl)
+                    val allowDisguised = secDest == "video" || secDest == "audio" || (isRangePlayback && !isNonMediaAsset)
+                    reportIfDownloadable(
+                        tabId = tabId,
+                        url = reqUrl,
+                        mime = hintMime,
+                        pageUrl = effectivePageUrl,
+                        allowDisguised = allowDisguised
+                    )
                     return null
                 }
             }

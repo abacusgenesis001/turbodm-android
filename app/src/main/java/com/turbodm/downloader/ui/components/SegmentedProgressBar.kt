@@ -25,7 +25,8 @@ import com.turbodm.downloader.ui.theme.EmeraldDone
 
 /**
  * Signature Windows IDM-style segmented progress bar visualizing each parallel part's
- * byte range filling up side by side in real time.
+ * range filling up side by side simultaneously in real time (works for BOTH HTTP byte-range
+ * downloads AND parallel HLS stream parts!).
  */
 @Composable
 fun SegmentedProgressBar(
@@ -64,26 +65,55 @@ fun SegmentedProgressBar(
             return@Canvas
         }
 
-        if (isHls || segments.isEmpty() || totalBytes <= 0L) {
+        // Parallel HLS parts: render each worker's chunk range filling simultaneously side-by-side!
+        if (isHls && segments.isNotEmpty()) {
+            val totalChunks = (segments.maxOfOrNull { it.endByte } ?: 0L) + 1L
+            val sorted = segments.sortedBy { it.startByte }
+            if (totalChunks > 1L && sorted.any { it.endByte >= it.startByte }) {
+                sorted.forEachIndexed { idx, seg ->
+                    val segStartX = (seg.startByte.toFloat() / totalChunks.toFloat()).coerceIn(0f, 1f) * w
+                    val segSpan = (seg.endByte - seg.startByte + 1L).coerceAtLeast(1L)
+                    val segWidth = (segSpan.toFloat() / totalChunks.toFloat()).coerceIn(0f, 1f) * w
+                    val filledWidth = segWidth * seg.progress
+
+                    val segColor = when (seg.status) {
+                        SegmentStatus.COMPLETED -> EmeraldDone
+                        SegmentStatus.ERROR -> CoralError
+                        SegmentStatus.PAUSED -> AmberPause
+                        SegmentStatus.RECEIVING -> CyanPrimary
+                        SegmentStatus.CONNECTING -> Color(0xFF60A5FA)
+                        SegmentStatus.IDLE -> CyanPrimary.copy(alpha = 0.45f)
+                    }
+
+                    if (filledWidth > 0f) {
+                        drawRect(
+                            color = segColor,
+                            topLeft = Offset(segStartX, 0f),
+                            size = Size(filledWidth, h)
+                        )
+                    }
+                    if (idx > 0 && segStartX > 1f) {
+                        drawLine(
+                            color = Color.Black.copy(alpha = 0.45f),
+                            start = Offset(segStartX, 0f),
+                            end = Offset(segStartX, h),
+                            strokeWidth = 1.5f
+                        )
+                    }
+                }
+                return@Canvas
+            }
+        }
+
+        if (segments.isEmpty() || totalBytes <= 0L) {
             val fillW = (w * overallProgress.coerceIn(0f, 1f))
             if (fillW > 0f) {
                 drawRect(color = fillForStatus, size = Size(fillW, h))
             }
-            if (isHls && segments.size > 1) {
-                val step = w / segments.size
-                for (i in 1 until segments.size) {
-                    drawLine(
-                        color = trackColor.copy(alpha = 0.65f),
-                        start = Offset(i * step, 0f),
-                        end = Offset(i * step, h),
-                        strokeWidth = 1.5f
-                    )
-                }
-            }
             return@Canvas
         }
 
-        // Draw each segment proportional to its actual byte range on disk.
+        // HTTP multi-part downloads: draw each segment proportional to its actual byte range on disk.
         val sorted = segments.sortedBy { it.startByte }
         sorted.forEachIndexed { idx, seg ->
             if (seg.endByte < seg.startByte) return@forEachIndexed
