@@ -146,6 +146,8 @@ fun BrowserScreen(
     browserRepository: BrowserRepository,
     filterListManager: FilterListManager,
     detectedMedia: List<DetectedMedia>,
+    pendingExternalUrl: String? = null,
+    onExternalUrlConsumed: () -> Unit = {},
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
     onMediaDetected: (DetectedMedia) -> Unit,
     onDownloadIntercepted: (url: String, fileName: String?, mimeType: String?, contentLength: Long, headers: Map<String, String>) -> Unit,
@@ -256,22 +258,21 @@ fun BrowserScreen(
         if (!latestSettings.autoSniffer) return
         val tab = tabs.firstOrNull { it.id == tabId }
         val ref = pageUrl?.takeIf { it.startsWith("http") } ?: tab?.url
-        val headers = buildHeadersFor(url, ref)
-        val detected = MediaSniffer.inspect(
+        // Fast check first so we NEVER call CookieManager.getCookie on every JS/CSS/image request!
+        val candidate = MediaSniffer.inspect(
             url = url,
             mimeType = mime,
             pageTitle = title?.ifBlank { tab?.title } ?: tab?.title,
             sourcePageUrl = ref,
-            headers = headers,
+            headers = emptyMap(),
             suggestedFileName = forcedFileName?.takeIf { it.isNotBlank() },
             forceDownload = !forcedFileName.isNullOrBlank(),
             allowDisguised = allowDisguised,
             checkAdBlock = latestSettings.adBlockEnabled,
             allowlist = latestSettings.adBlockAllowlist
-        )
-        if (detected != null) {
-            mainHandler.post { onMediaDetected(detected) }
-        }
+        ) ?: return
+        val headers = buildHeadersFor(url, ref)
+        mainHandler.post { onMediaDetected(candidate.copy(headers = headers)) }
     }
 
     fun openNewTab(isPrivate: Boolean, initialUrl: String? = null): BrowserTab {
@@ -490,10 +491,14 @@ fun BrowserScreen(
                 }
             }
 
+            val hasDocStartScript = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+
             fun applyCosmeticRules(view: WebView?, pageUrl: String) {
                 if (!latestSettings.adBlockEnabled) return
                 if (AdBlocker.isAllowlisted(pageUrl, latestSettings.adBlockAllowlist)) return
-                view?.evaluateJavascript(AdBlocker.INJECTED_ADBLOCK_JS, null)
+                if (!hasDocStartScript) {
+                    view?.evaluateJavascript(AdBlocker.INJECTED_ADBLOCK_JS, null)
+                }
                 val css = AdBlocker.cosmeticCssFor(pageUrl)
                 if (css.isNotEmpty()) {
                     val escaped = JSONObject.quote(css)
@@ -516,7 +521,6 @@ fun BrowserScreen(
                             )
                         }
                         if (tabId == activeTabId) addressText = url
-                        applyCosmeticRules(view, url)
                     }
                 }
 
@@ -529,7 +533,7 @@ fun BrowserScreen(
                     }
                     val pageUrl = url ?: return
                     applyCosmeticRules(view, pageUrl)
-                    if (latestSettings.autoSniffer) {
+                    if (latestSettings.autoSniffer && !hasDocStartScript) {
                         view?.evaluateJavascript(MediaSniffer.INJECTED_SNIFFER_JS, null)
                     }
                     tabs.firstOrNull { it.id == tabId }?.let { live ->
@@ -612,21 +616,13 @@ fun BrowserScreen(
                         return AdBlocker.emptyBlockedResponse(reqUrl)
                     }
 
-                    // Layer 2: IDM-style universal sniffer checking extensions, Sec-Fetch-Dest, Accept, and Range playback headers.
-                    val rangeHeader = (reqHeaders["Range"] ?: reqHeaders["range"]).orEmpty()
-                    val isRangePlayback = rangeHeader.startsWith("bytes=", ignoreCase = true)
-                    val isNonMediaAsset = pathLower.endsWith(".js") || pathLower.endsWith(".mjs") ||
-                        pathLower.endsWith(".css") || pathLower.endsWith(".woff") || pathLower.endsWith(".woff2") ||
-                        pathLower.endsWith(".png") || pathLower.endsWith(".jpg") || pathLower.endsWith(".jpeg") ||
-                        pathLower.endsWith(".webp") || pathLower.endsWith(".gif") || pathLower.endsWith(".svg")
-
+                    // Layer 2: IDM-style universal sniffer checking extensions, Sec-Fetch-Dest, and Accept headers.
                     val hintMime = when {
                         secDest == "video" || accept.contains("video/") -> "video/mp4"
                         secDest == "audio" || accept.contains("audio/") -> "audio/mpeg"
-                        isRangePlayback && !isNonMediaAsset -> "video/mp4"
                         else -> null
                     }
-                    val allowDisguised = secDest == "video" || secDest == "audio" || (isRangePlayback && !isNonMediaAsset)
+                    val allowDisguised = secDest == "video" || secDest == "audio"
                     reportIfDownloadable(
                         tabId = tabId,
                         url = reqUrl,
@@ -662,6 +658,15 @@ fun BrowserScreen(
             if (tab.url.startsWith("http")) {
                 loadUrl(tab.url)
             }
+        }
+    }
+
+    // Open a URL sent from the Add Download dialog's "Open in Browser" button.
+    LaunchedEffect(pendingExternalUrl) {
+        val extUrl = pendingExternalUrl
+        if (!extUrl.isNullOrBlank() && extUrl.startsWith("http")) {
+            navigate(extUrl)
+            onExternalUrlConsumed()
         }
     }
 

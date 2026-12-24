@@ -65,10 +65,127 @@ class TurboDownloadManager(
         }
     }
 
+    sealed class UrlInspectOutcome {
+        data class DirectFile(val probe: ProbeResult) : UrlInspectOutcome()
+        data class HlsStream(
+            val url: String,
+            val title: String,
+            val variants: List<HlsVariant>,
+            val durationSec: Double?,
+            val estimatedSize: Long
+        ) : UrlInspectOutcome()
+        data class PageMediaList(
+            val pageUrl: String,
+            val pageTitle: String,
+            val items: List<DetectedMedia>,
+            val hint: String? = null
+        ) : UrlInspectOutcome()
+        data class Error(val message: String) : UrlInspectOutcome()
+    }
+
     suspend fun inspectUrl(url: String, headers: Map<String, String> = emptyMap()): ProbeResult? =
         withContext(Dispatchers.IO) {
             runCatching { probe.probe(url, headers) }.getOrNull()
         }
+
+    suspend fun parseUrlForDialog(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        onStatus: (String) -> Unit = {}
+    ): UrlInspectOutcome = withContext(Dispatchers.IO) {
+        val clean = url.trim()
+        val settings = settingsRepository.settings.value
+        onStatus("Checking URL...")
+        val probed = runCatching { probe.probe(clean, headers) }.getOrNull()
+
+        // 1. Direct HLS playlist URL (.m3u8)
+        if (probed?.isHls == true || HttpProbe.isHlsResource(clean, probed?.mimeType)) {
+            onStatus("Parsing HLS stream qualities...")
+            val variants = fetchHlsVariants(probed?.finalUrl ?: clean, headers)
+            val info = probeHlsInfo(probed?.finalUrl ?: clean, headers)
+            return@withContext UrlInspectOutcome.HlsStream(
+                url = probed?.finalUrl ?: clean,
+                title = probed?.fileName ?: FormatUtils.inferFileName(clean),
+                variants = variants,
+                durationSec = info?.durationSec,
+                estimatedSize = info?.estimatedBytes ?: -1L
+            )
+        }
+
+        // 2. HTML webpage -> parse ALL videos, audio, and downloadable files on the page!
+        val mimeLower = probed?.mimeType.orEmpty().lowercase()
+        val looksHtml = mimeLower.contains("text/html") || mimeLower.contains("application/xhtml")
+        if (looksHtml) {
+            onStatus("Scanning webpage HTML for videos & files...")
+            val pageParser = PageMediaParser(client, probe)
+            val staticResult = pageParser.fetchAndParse(
+                pageUrl = probed?.finalUrl ?: clean,
+                headers = headers,
+                checkAdBlock = settings.adBlockEnabled,
+                allowlist = settings.adBlockAllowlist,
+                enrichTopItems = true
+            )
+
+            if (staticResult.items.isNotEmpty()) {
+                return@withContext UrlInspectOutcome.PageMediaList(
+                    pageUrl = staticResult.pageUrl,
+                    pageTitle = staticResult.pageTitle,
+                    items = staticResult.items,
+                    hint = staticResult.hint
+                )
+            }
+
+            // Pass 2: Lightweight headless WebView scan for dynamic JS SPAs.
+            onStatus("Scanning dynamic JavaScript players...")
+            val jsFound = runCatching {
+                HeadlessPageScanner.scan(context, probed?.finalUrl ?: clean, settings, timeoutMs = 7500L)
+            }.getOrDefault(emptyList())
+
+            if (jsFound.isNotEmpty()) {
+                // Enrich discovered items with MB sizes / HLS metadata.
+                val enriched = jsFound.take(12).map { item ->
+                    if (item.estimatedSize > 0L) return@map item
+                    val isHls = item.mediaType == MediaType.HLS_MASTER || item.mediaType == MediaType.HLS_MEDIA
+                    if (isHls) {
+                        val info = probeHlsInfo(item.url, item.headers)
+                        item.copy(
+                            estimatedSize = info?.estimatedBytes ?: -1L,
+                            resolution = info?.resolution,
+                            durationSec = info?.durationSec
+                        )
+                    } else {
+                        val p = runCatching { probe.probe(item.url, item.headers) }.getOrNull()
+                        if (p != null) {
+                            item.copy(
+                                estimatedSize = if (p.contentLength > 0L) p.contentLength else -1L,
+                                mimeType = p.mimeType.ifBlank { item.mimeType }
+                            )
+                        } else item
+                    }
+                }
+                return@withContext UrlInspectOutcome.PageMediaList(
+                    pageUrl = staticResult.pageUrl,
+                    pageTitle = staticResult.pageTitle,
+                    items = enriched,
+                    hint = null
+                )
+            }
+
+            return@withContext UrlInspectOutcome.PageMediaList(
+                pageUrl = staticResult.pageUrl,
+                pageTitle = staticResult.pageTitle,
+                items = emptyList(),
+                hint = staticResult.hint
+            )
+        }
+
+        // 3. Direct downloadable file (MP4/MP3/ZIP/APK/EXE/PDF/etc.)
+        if (probed != null) {
+            return@withContext UrlInspectOutcome.DirectFile(probed)
+        }
+
+        return@withContext UrlInspectOutcome.Error("Could not reach URL (you can still try downloading or open in Browser).")
+    }
 
     suspend fun fetchHlsVariants(url: String, headers: Map<String, String> = emptyMap()): List<HlsVariant> =
         withContext(Dispatchers.IO) {

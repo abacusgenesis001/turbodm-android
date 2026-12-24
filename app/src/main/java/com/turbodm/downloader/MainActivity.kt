@@ -68,6 +68,7 @@ class MainActivity : ComponentActivity() {
 
     private var lastClipboardUrl: String? = null
     private var incomingRequest = mutableStateOf<PendingAddRequest?>(null)
+    private var pendingBrowserUrl = mutableStateOf<String?>(null)
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -180,6 +181,8 @@ class MainActivity : ComponentActivity() {
                                 browserRepository = app.browserRepository,
                                 filterListManager = app.filterListManager,
                                 detectedMedia = detectedMedia,
+                                pendingExternalUrl = pendingBrowserUrl.value,
+                                onExternalUrlConsumed = { pendingBrowserUrl.value = null },
                                 onUpdateSettings = { transform -> app.settingsRepository.update(transform) },
                                 onMediaDetected = { media ->
                                     app.downloadManager.recordDetectedMedia(media)
@@ -260,7 +263,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Add Download Dialog (IDM file info + parts picker)
+                // Add Download Dialog (IDM file info + Webpage Video Parser)
                 val addReq = incomingRequest.value
                 if (addReq != null) {
                     AddDownloadDialog(
@@ -268,8 +271,12 @@ class MainActivity : ComponentActivity() {
                         initialFileName = addReq.fileName,
                         defaultConnections = settings.defaultConnections,
                         headers = addReq.headers,
-                        onProbeUrl = { url, hdrs -> app.downloadManager.inspectUrl(url, hdrs) },
+                        onParseUrl = { url, hdrs, status ->
+                            app.downloadManager.parseUrlForDialog(url, hdrs, status)
+                        },
                         onConfirm = { url, fileName, connections, startNow, probed ->
+                            val isHls = probed?.isHls == true ||
+                                com.turbodm.downloader.engine.HttpProbe.isHlsResource(url, probed?.mimeType ?: addReq.mimeType)
                             app.downloadManager.enqueue(
                                 url = url,
                                 fileName = fileName,
@@ -277,11 +284,37 @@ class MainActivity : ComponentActivity() {
                                 headers = addReq.headers,
                                 mimeType = probed?.mimeType ?: addReq.mimeType,
                                 knownSize = probed?.contentLength ?: addReq.contentLength,
-                                isHls = probed?.isHls == true,
+                                isHls = isHls,
                                 startImmediately = startNow
                             )
                             incomingRequest.value = null
                             selectedTab = 0
+                        },
+                        onDownloadBatch = { items, connections ->
+                            items.forEach { item ->
+                                val isHls = item.mediaType == MediaType.HLS_MASTER ||
+                                    item.mediaType == MediaType.HLS_MEDIA
+                                app.downloadManager.enqueue(
+                                    url = item.url,
+                                    fileName = item.fileName,
+                                    maxConnections = connections,
+                                    headers = item.headers,
+                                    mimeType = item.mimeType,
+                                    knownSize = item.estimatedSize,
+                                    isHls = isHls,
+                                    startImmediately = true
+                                )
+                            }
+                            incomingRequest.value = null
+                            selectedTab = 0
+                            scope.launch {
+                                snackbarHostState.showSnackbar("Queued ${items.size} download(s)")
+                            }
+                        },
+                        onOpenInBrowser = { targetUrl ->
+                            incomingRequest.value = null
+                            pendingBrowserUrl.value = targetUrl
+                            selectedTab = 1
                         },
                         onDismiss = { incomingRequest.value = null }
                     )

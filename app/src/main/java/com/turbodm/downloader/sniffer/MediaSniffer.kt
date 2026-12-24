@@ -318,7 +318,23 @@ object MediaSniffer {
                 } catch (e) {}
             };
 
-            // 3. Hook fetch() — inspect response headers AND peek text bodies for #EXTM3U!
+            var lastScanAt = 0;
+            var scanTimer = null;
+            function scheduleScan() {
+                var now = Date.now();
+                if (now - lastScanAt >= 1200) {
+                    lastScanAt = now;
+                    window.__turboDmScanDom();
+                } else if (!scanTimer) {
+                    scanTimer = setTimeout(function() {
+                        scanTimer = null;
+                        lastScanAt = Date.now();
+                        window.__turboDmScanDom();
+                    }, 1200);
+                }
+            }
+
+            // 3. Lightweight fetch() hook — NEVER clones unknown-size/streaming/binary responses!
             var origFetch = window.fetch;
             if (origFetch) {
                 window.fetch = function(resource, init) {
@@ -336,13 +352,13 @@ object MediaSniffer {
                             var cd = (resp.headers && resp.headers.get('content-disposition')) || '';
                             if (isMediaMime(ct, cd)) {
                                 report(finalUrl, ct, bestTitle(null), '', true);
-                            } else if (finalUrl && !skipPeekRe.test(finalUrl)) {
-                                // Peek disguised/extensionless HLS playlists starting with #EXTM3U
-                                var cl = parseInt((resp.headers && resp.headers.get('content-length')) || '0', 10);
-                                var smallEnough = isNaN(cl) || cl === 0 || cl < 2000000;
-                                if (smallEnough && resp.clone) {
+                            } else if (finalUrl && !skipPeekRe.test(finalUrl) && resp.clone) {
+                                // Only peek explicitly small text/playlist responses so streaming bodies never stall.
+                                var cl = parseInt((resp.headers && resp.headers.get('content-length')) || '-1', 10);
+                                var isPlaylistHint = /(m3u8|playlist|manifest|master|index)/i.test(finalUrl) || /text\/plain/i.test(ct);
+                                if (isPlaylistHint && cl > 0 && cl < 524288) {
                                     resp.clone().text().then(function(txt) {
-                                        if (txt && txt.trimStart().indexOf('#EXTM3U') === 0) {
+                                        if (txt && txt.slice(0, 32).trimStart().indexOf('#EXTM3U') === 0) {
                                             report(finalUrl, 'application/vnd.apple.mpegurl', bestTitle(null), '', true);
                                         }
                                     }).catch(function() {});
@@ -354,7 +370,7 @@ object MediaSniffer {
                 };
             }
 
-            // 4. Hook XMLHttpRequest — inspect response headers AND responseText for #EXTM3U!
+            // 4. Lightweight XMLHttpRequest hook — skips binary/large responses safely.
             var origOpen = XMLHttpRequest.prototype.open;
             var origSend = XMLHttpRequest.prototype.send;
             XMLHttpRequest.prototype.open = function(method, url) {
@@ -369,8 +385,8 @@ object MediaSniffer {
             XMLHttpRequest.prototype.send = function() {
                 var xhr = this;
                 try {
-                    xhr.addEventListener('readystatechange', function() {
-                        if (xhr.readyState !== 4 || xhr.status < 200 || xhr.status >= 300) return;
+                    xhr.addEventListener('load', function() {
+                        if (xhr.status < 200 || xhr.status >= 300) return;
                         try {
                             var finalUrl = xhr.responseURL || xhr.__turboDmUrl || '';
                             var ct = xhr.getResponseHeader('content-type') || '';
@@ -378,9 +394,13 @@ object MediaSniffer {
                             if (isMediaMime(ct, cd)) {
                                 report(finalUrl, ct, bestTitle(null), '', true);
                             } else if ((xhr.responseType === '' || xhr.responseType === 'text') && finalUrl) {
-                                var sample = (xhr.responseText || '').slice(0, 64).trimStart();
-                                if (sample.indexOf('#EXTM3U') === 0) {
-                                    report(finalUrl, 'application/vnd.apple.mpegurl', bestTitle(null), '', true);
+                                var cl = parseInt(xhr.getResponseHeader('content-length') || '-1', 10);
+                                var isPlaylistHint = /(m3u8|playlist|manifest|master|index)/i.test(finalUrl) || /text\/plain/i.test(ct);
+                                if (isPlaylistHint && cl > 0 && cl < 524288) {
+                                    var sample = (xhr.responseText || '').slice(0, 32).trimStart();
+                                    if (sample.indexOf('#EXTM3U') === 0) {
+                                        report(finalUrl, 'application/vnd.apple.mpegurl', bestTitle(null), '', true);
+                                    }
                                 }
                             }
                         } catch (e) {}
@@ -390,17 +410,15 @@ object MediaSniffer {
             };
 
             if (document.readyState === 'loading') {
-                document.addEventListener('DOMContentLoaded', window.__turboDmScanDom);
+                document.addEventListener('DOMContentLoaded', scheduleScan);
             } else {
-                window.__turboDmScanDom();
+                scheduleScan();
             }
-            var observer = new MutationObserver(function() {
-                window.__turboDmScanDom();
-            });
+            var observer = new MutationObserver(scheduleScan);
             if (document.documentElement) {
-                observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'href'] });
+                observer.observe(document.documentElement, { childList: true, subtree: true });
             }
-            setInterval(window.__turboDmScanDom, 2000);
+            setInterval(scheduleScan, 4000);
         })();
     """
 
