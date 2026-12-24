@@ -104,6 +104,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import com.turbodm.downloader.adblock.AdBlockScriptlets
+import com.turbodm.downloader.adblock.FilterListManager
+import com.turbodm.downloader.adblock.ResourceType
 import com.turbodm.downloader.browser.BrowserBookmark
 import com.turbodm.downloader.browser.BrowserRepository
 import com.turbodm.downloader.browser.BrowserTab
@@ -123,6 +128,9 @@ import com.turbodm.downloader.ui.theme.AmberPause
 import com.turbodm.downloader.ui.theme.CoralError
 import com.turbodm.downloader.ui.theme.CyanPrimary
 import com.turbodm.downloader.ui.theme.EmeraldDone
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
@@ -136,6 +144,7 @@ fun BrowserScreen(
     isVisible: Boolean,
     settings: AppSettings,
     browserRepository: BrowserRepository,
+    filterListManager: FilterListManager,
     detectedMedia: List<DetectedMedia>,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
     onMediaDetected: (DetectedMedia) -> Unit,
@@ -145,8 +154,14 @@ fun BrowserScreen(
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val latestSettings by rememberUpdatedState(settings)
+
+    val filterLists by filterListManager.lists.collectAsState()
+    val activeRuleCount by filterListManager.totalRules.collectAsState()
+    val isUpdatingLists by filterListManager.isUpdating.collectAsState()
+    val updateMessage by filterListManager.lastUpdateMessage.collectAsState()
 
     // Tab management state (each tab owns a kept-alive WebView instance).
     val tabs = remember { mutableStateListOf(BrowserTab()) }
@@ -331,6 +346,17 @@ fun BrowserScreen(
                 findTotalMatches = numberOfMatches
             }
 
+            // Document-start Opera/uBOL scriptlets run BEFORE any page script can hijack clicks or pop-unders.
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                runCatching {
+                    WebViewCompat.addDocumentStartJavaScript(
+                        this,
+                        AdBlockScriptlets.DOCUMENT_START_JS,
+                        setOf("*")
+                    )
+                }
+            }
+
             addJavascriptInterface(
                 object {
                     @JavascriptInterface
@@ -432,6 +458,20 @@ fun BrowserScreen(
                 }
             }
 
+            fun applyCosmeticRules(view: WebView?, pageUrl: String) {
+                if (!latestSettings.adBlockEnabled) return
+                if (AdBlocker.isAllowlisted(pageUrl, latestSettings.adBlockAllowlist)) return
+                view?.evaluateJavascript(AdBlocker.INJECTED_ADBLOCK_JS, null)
+                val css = AdBlocker.cosmeticCssFor(pageUrl)
+                if (css.isNotEmpty()) {
+                    val escaped = JSONObject.quote(css)
+                    view?.evaluateJavascript(
+                        "if(window.__turboDmApplyCosmeticCss){window.__turboDmApplyCosmeticCss($escaped);}",
+                        null
+                    )
+                }
+            }
+
             webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     if (!url.isNullOrBlank() && url.startsWith("http")) {
@@ -444,6 +484,7 @@ fun BrowserScreen(
                             )
                         }
                         if (tabId == activeTabId) addressText = url
+                        applyCosmeticRules(view, url)
                     }
                 }
 
@@ -455,10 +496,7 @@ fun BrowserScreen(
                         )
                     }
                     val pageUrl = url ?: return
-                    val allowlisted = AdBlocker.isAllowlisted(pageUrl, latestSettings.adBlockAllowlist)
-                    if (latestSettings.adBlockEnabled && !allowlisted) {
-                        view?.evaluateJavascript(AdBlocker.INJECTED_ADBLOCK_JS, null)
-                    }
+                    applyCosmeticRules(view, pageUrl)
                     if (latestSettings.autoSniffer) {
                         view?.evaluateJavascript(MediaSniffer.INJECTED_SNIFFER_JS, null)
                     }
@@ -478,7 +516,8 @@ fun BrowserScreen(
                             pageUrl = sourceUrl,
                             enabled = latestSettings.adBlockEnabled,
                             allowlist = latestSettings.adBlockAllowlist,
-                            customBlockedDomains = latestSettings.customBlockedDomains
+                            customBlockedDomains = latestSettings.customBlockedDomains,
+                            resourceType = ResourceType.DOCUMENT
                         )
                     val isSpamScheme = target.substringBefore(':', "").lowercase() in
                         setOf("intent", "market", "itms", "itms-apps")
@@ -506,14 +545,33 @@ fun BrowserScreen(
                 ): WebResourceResponse? {
                     val reqUrl = request?.url?.toString() ?: return null
                     val liveTab = tabs.firstOrNull { it.id == tabId }
+                    val reqHeaders = request.requestHeaders.orEmpty()
+                    val referer = reqHeaders["Referer"] ?: reqHeaders["referer"]
+                    val effectivePageUrl = referer?.takeIf { it.startsWith("http") } ?: liveTab?.url
 
-                    // Layer 1: Instant network ad/tracker/pop-under blocking.
+                    val secDest = (reqHeaders["Sec-Fetch-Dest"] ?: reqHeaders["sec-fetch-dest"]).orEmpty().lowercase()
+                    val accept = (reqHeaders["Accept"] ?: reqHeaders["accept"]).orEmpty().lowercase()
+                    val pathLower = reqUrl.substringBefore('?').substringBefore('#').lowercase()
+                    val resType = when {
+                        request.isForMainFrame -> ResourceType.DOCUMENT
+                        secDest == "iframe" || secDest == "frame" -> ResourceType.SUBDOCUMENT
+                        secDest == "script" || pathLower.endsWith(".js") || pathLower.endsWith(".mjs") -> ResourceType.SCRIPT
+                        secDest == "image" || accept.startsWith("image/") -> ResourceType.IMAGE
+                        secDest == "style" || pathLower.endsWith(".css") -> ResourceType.STYLESHEET
+                        secDest == "video" || secDest == "audio" || pathLower.endsWith(".m3u8") || pathLower.endsWith(".mp4") -> ResourceType.MEDIA
+                        secDest == "font" || pathLower.endsWith(".woff2") -> ResourceType.FONT
+                        reqHeaders["X-Requested-With"] != null || secDest == "empty" -> ResourceType.XMLHTTPREQUEST
+                        else -> ResourceType.OTHER
+                    }
+
+                    // Layer 1: Compiled Opera/uBOL EasyList + EasyPrivacy + Peter Lowe blocking.
                     if (AdBlocker.shouldBlockRequest(
                             requestUrl = reqUrl,
-                            pageUrl = liveTab?.url,
+                            pageUrl = effectivePageUrl,
                             enabled = latestSettings.adBlockEnabled,
                             allowlist = latestSettings.adBlockAllowlist,
-                            customBlockedDomains = latestSettings.customBlockedDomains
+                            customBlockedDomains = latestSettings.customBlockedDomains,
+                            resourceType = resType
                         )
                     ) {
                         mainHandler.post {
@@ -523,13 +581,12 @@ fun BrowserScreen(
                     }
 
                     // Layer 2: Universal sniffer for videos, HLS, audio, executables, docs, archives.
-                    val accept = request.requestHeaders?.get("Accept")
                     val hintMime = when {
-                        accept?.contains("video/") == true -> "video/mp4"
-                        accept?.contains("audio/") == true -> "audio/mpeg"
+                        accept.contains("video/") -> "video/mp4"
+                        accept.contains("audio/") -> "audio/mpeg"
                         else -> null
                     }
-                    reportIfDownloadable(tabId, reqUrl, mime = hintMime, pageUrl = liveTab?.url)
+                    reportIfDownloadable(tabId, reqUrl, mime = hintMime, pageUrl = effectivePageUrl)
                     return null
                 }
             }
@@ -896,15 +953,28 @@ fun BrowserScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    // Home button
+                    // Back & Forward buttons aligned directly with the URL bar
                     IconButton(
-                        onClick = {
-                            updateTab(activeTab.id) { it.copy(showHome = true, title = if (it.isPrivate) "Private Tab" else "New Tab") }
-                            addressText = ""
-                        },
-                        modifier = Modifier.size(34.dp)
+                        onClick = { activeWebView?.goBack() },
+                        enabled = activeTab.canGoBack && !activeTab.showHome,
+                        modifier = Modifier.size(30.dp)
                     ) {
-                        Icon(Icons.Default.Home, contentDescription = "Home", modifier = Modifier.size(20.dp))
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back",
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = { activeWebView?.goForward() },
+                        enabled = activeTab.canGoForward && !activeTab.showHome,
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                            contentDescription = "Forward",
+                            modifier = Modifier.size(19.dp)
+                        )
                     }
 
                     // Pill address bar with Shield + SSL lock + URL + Bookmark star
@@ -1060,7 +1130,7 @@ fun BrowserScreen(
                             expanded = menuExpanded,
                             onDismissRequest = { menuExpanded = false }
                         ) {
-                            // Top navigation icon row inside menu (classic Firefox Android!)
+                            // Top quick action icon row inside menu (classic Firefox Android!)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1068,16 +1138,13 @@ fun BrowserScreen(
                                 horizontalArrangement = Arrangement.SpaceEvenly
                             ) {
                                 IconButton(
-                                    onClick = { menuExpanded = false; activeWebView?.goBack() },
-                                    enabled = activeTab.canGoBack && !activeTab.showHome
+                                    onClick = {
+                                        menuExpanded = false
+                                        updateTab(activeTab.id) { it.copy(showHome = true, title = if (it.isPrivate) "Private Tab" else "New Tab") }
+                                        addressText = ""
+                                    }
                                 ) {
-                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back")
-                                }
-                                IconButton(
-                                    onClick = { menuExpanded = false; activeWebView?.goForward() },
-                                    enabled = activeTab.canGoForward && !activeTab.showHome
-                                ) {
-                                    Icon(Icons.AutoMirrored.Filled.ArrowForward, "Forward")
+                                    Icon(Icons.Default.Home, "Home")
                                 }
                                 IconButton(
                                     onClick = { menuExpanded = false; activeWebView?.reload() },
@@ -1296,6 +1363,18 @@ fun BrowserScreen(
             currentUrl = activeTab.url,
             tabBlockedCount = activeTab.blockedCount,
             settings = settings,
+            filterLists = filterLists,
+            activeRuleCount = activeRuleCount,
+            isUpdatingLists = isUpdatingLists,
+            updateMessage = updateMessage,
+            onToggleList = { id, enabled -> filterListManager.toggleList(id, enabled) },
+            onUpdateLists = {
+                scope.launch {
+                    val count = filterListManager.updateAllLists()
+                    Toast.makeText(context, "AdBlock ready: $count rules active", Toast.LENGTH_SHORT).show()
+                    activeWebView?.reload()
+                }
+            },
             onToggleSiteProtection = { host, allow ->
                 onUpdateSettings { s ->
                     val next = if (allow) s.adBlockAllowlist + host else s.adBlockAllowlist - host

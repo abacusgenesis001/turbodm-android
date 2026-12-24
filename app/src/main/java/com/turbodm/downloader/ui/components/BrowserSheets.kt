@@ -409,6 +409,12 @@ fun ShieldProtectionSheet(
     currentUrl: String,
     tabBlockedCount: Int,
     settings: AppSettings,
+    filterLists: List<com.turbodm.downloader.adblock.FilterListSource>,
+    activeRuleCount: Int,
+    isUpdatingLists: Boolean,
+    updateMessage: String?,
+    onToggleList: (id: String, enabled: Boolean) -> Unit,
+    onUpdateLists: () -> Unit,
     onToggleSiteProtection: (host: String, allow: Boolean) -> Unit,
     onToggleAdBlock: (Boolean) -> Unit,
     onTogglePopupBlock: (Boolean) -> Unit,
@@ -544,8 +550,69 @@ fun ShieldProtectionSheet(
                 }
             }
 
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Filter Lists (Opera / uBOL Engine)",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = updateMessage ?: "$activeRuleCount active rules compiled",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                OutlinedButton(
+                    onClick = onUpdateLists,
+                    enabled = !isUpdatingLists
+                ) {
+                    Text(if (isUpdatingLists) "Updating..." else "Update", fontSize = 11.sp)
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                filterLists.forEach { src ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(src.name, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    text = if (src.ruleCount > 0) "${src.ruleCount} rules • ${src.description}"
+                                    else src.description,
+                                    fontSize = 10.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Switch(
+                                checked = src.enabled,
+                                onCheckedChange = { enabled -> onToggleList(src.id, enabled) }
+                            )
+                        }
+                    }
+                }
+            }
+
             Surface(
-                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
                 shape = RoundedCornerShape(10.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -556,8 +623,8 @@ fun ShieldProtectionSheet(
                     Icon(Icons.Default.PrivacyTip, null, tint = CyanPrimary, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        "Includes 120+ ad/pop-under hosts, transparent overlay removal, and cosmetic CSS hiding.",
-                        fontSize = 11.sp,
+                        "Uses EasyList, EasyPrivacy, Peter Lowe & uBlock Origin syntax with document-start anti-popup scriptlets. (Android WebView cannot install Chrome/Firefox extensions directly.)",
+                        fontSize = 10.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }

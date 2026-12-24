@@ -30,6 +30,9 @@ import com.turbodm.downloader.data.AppSettings
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
+    activeAdBlockRules: Int = 0,
+    isUpdatingAdBlock: Boolean = false,
+    onUpdateAdBlockLists: () -> Unit = {},
     onUpdate: ((AppSettings) -> AppSettings) -> Unit,
     onClearCompleted: () -> Unit
 ) {
@@ -115,10 +118,20 @@ fun SettingsScreen(
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
             SwitchRow(
                 title = "Block click-ads & pop-unders",
-                subtitle = "Stop window.open popups and invisible click-trap overlays",
+                subtitle = "Stop window.open, synthetic <a>.click() & overlay traps",
                 checked = settings.popupBlockEnabled,
                 onCheckedChange = { checked -> onUpdate { it.copy(popupBlockEnabled = checked) } }
             )
+            OutlinedButton(
+                onClick = onUpdateAdBlockLists,
+                enabled = !isUpdatingAdBlock,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    if (isUpdatingAdBlock) "Updating EasyList / uBO rules..."
+                    else "Update AdBlock Lists ($activeAdBlockRules rules active)"
+                )
+            }
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
             SwitchRow(
                 title = "Auto-detect videos & all downloads",

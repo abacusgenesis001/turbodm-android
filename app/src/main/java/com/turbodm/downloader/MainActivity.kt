@@ -178,6 +178,7 @@ class MainActivity : ComponentActivity() {
                                 isVisible = selectedTab == 1,
                                 settings = settings,
                                 browserRepository = app.browserRepository,
+                                filterListManager = app.filterListManager,
                                 detectedMedia = detectedMedia,
                                 onUpdateSettings = { transform -> app.settingsRepository.update(transform) },
                                 onMediaDetected = { media ->
@@ -228,6 +229,8 @@ class MainActivity : ComponentActivity() {
                         }
 
                         if (selectedTab == 2) {
+                            val activeRules by app.filterListManager.totalRules.collectAsState()
+                            val updatingRules by app.filterListManager.isUpdating.collectAsState()
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
@@ -236,6 +239,14 @@ class MainActivity : ComponentActivity() {
                             ) {
                                 SettingsScreen(
                                     settings = settings,
+                                    activeAdBlockRules = activeRules,
+                                    isUpdatingAdBlock = updatingRules,
+                                    onUpdateAdBlockLists = {
+                                        scope.launch {
+                                            val count = app.filterListManager.updateAllLists()
+                                            snackbarHostState.showSnackbar("AdBlock updated: $count rules active")
+                                        }
+                                    },
                                     onUpdate = { transform -> app.settingsRepository.update(transform) },
                                     onClearCompleted = {
                                         app.downloadManager.clearCompleted()

@@ -1,6 +1,7 @@
 package com.turbodm.downloader
 
 import android.app.Application
+import com.turbodm.downloader.adblock.FilterListManager
 import com.turbodm.downloader.browser.BrowserRepository
 import com.turbodm.downloader.data.SettingsRepository
 import com.turbodm.downloader.data.TaskRepository
@@ -21,6 +22,8 @@ class TurboDmApplication : Application() {
         private set
     lateinit var browserRepository: BrowserRepository
         private set
+    lateinit var filterListManager: FilterListManager
+        private set
     lateinit var downloadManager: TurboDownloadManager
         private set
 
@@ -40,6 +43,7 @@ class TurboDmApplication : Application() {
         settingsRepository = SettingsRepository(this)
         taskRepository = TaskRepository(File(filesDir, "downloads_queue.json"))
         browserRepository = BrowserRepository(File(filesDir, "browser_data.json"))
+        filterListManager = FilterListManager(this, httpClient)
         downloadManager = TurboDownloadManager(
             context = this,
             client = httpClient,
