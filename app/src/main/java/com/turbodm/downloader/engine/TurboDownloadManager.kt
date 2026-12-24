@@ -1,0 +1,334 @@
+package com.turbodm.downloader.engine
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import com.turbodm.downloader.data.DetectedMedia
+import com.turbodm.downloader.data.DownloadStatus
+import com.turbodm.downloader.data.DownloadTask
+import com.turbodm.downloader.data.FormatUtils
+import com.turbodm.downloader.data.SegmentStatus
+import com.turbodm.downloader.data.SettingsRepository
+import com.turbodm.downloader.data.TaskRepository
+import com.turbodm.downloader.service.DownloadForegroundService
+import com.turbodm.downloader.service.MediaStoreExporter
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+
+class TurboDownloadManager(
+    private val context: Context,
+    private val client: OkHttpClient,
+    private val taskRepository: TaskRepository,
+    private val settingsRepository: SettingsRepository
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val probe = HttpProbe(client)
+    private val segmentedEngine = SegmentedDownloadEngine(client, probe)
+    private val hlsEngine = HlsDownloadEngine(client)
+    private val globalSpeedLimiter = SpeedLimiter(settingsRepository.settings.value.globalSpeedLimitKbps)
+
+    private val _tasks = MutableStateFlow(taskRepository.loadAll())
+    val tasks: StateFlow<List<DownloadTask>> = _tasks.asStateFlow()
+
+    private val _totalSpeedBytesPerSec = MutableStateFlow(0L)
+    val totalSpeedBytesPerSec: StateFlow<Long> = _totalSpeedBytesPerSec.asStateFlow()
+
+    private val _detectedMedia = MutableStateFlow<List<DetectedMedia>>(emptyList())
+    val detectedMedia: StateFlow<List<DetectedMedia>> = _detectedMedia.asStateFlow()
+
+    private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val lastPersistMap = ConcurrentHashMap<String, Long>()
+    private val listLock = Any()
+
+    init {
+        scope.launch {
+            settingsRepository.settings.collect { settings ->
+                globalSpeedLimiter.limitKbps = settings.globalSpeedLimitKbps
+            }
+        }
+    }
+
+    suspend fun inspectUrl(url: String, headers: Map<String, String> = emptyMap()): ProbeResult? =
+        withContext(Dispatchers.IO) {
+            runCatching { probe.probe(url, headers) }.getOrNull()
+        }
+
+    suspend fun fetchHlsVariants(url: String, headers: Map<String, String> = emptyMap()): List<HlsVariant> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val builder = okhttp3.Request.Builder().url(url)
+                headers.forEach { (k, v) ->
+                    if (k.isNotBlank() && v.isNotBlank()) builder.header(k, v)
+                }
+                client.newCall(builder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use emptyList()
+                    val body = resp.body?.string() ?: return@use emptyList()
+                    when (val parsed = HlsParser.parse(body, resp.request.url.toString())) {
+                        is HlsPlaylist.Master -> parsed.variants
+                        is HlsPlaylist.Media -> emptyList()
+                    }
+                }
+            }.getOrDefault(emptyList())
+        }
+
+    fun recordDetectedMedia(media: DetectedMedia) {
+        val current = _detectedMedia.value
+        if (current.any { it.url == media.url }) return
+        _detectedMedia.value = (listOf(media) + current).take(50)
+    }
+
+    fun clearDetectedMedia() {
+        _detectedMedia.value = emptyList()
+    }
+
+    fun enqueue(
+        url: String,
+        fileName: String? = null,
+        maxConnections: Int? = null,
+        headers: Map<String, String> = emptyMap(),
+        mimeType: String? = null,
+        knownSize: Long = -1L,
+        isHls: Boolean = false,
+        startImmediately: Boolean = true
+    ): DownloadTask {
+        val saveDir = MediaStoreExporter.getWorkingDownloadDir(context).absolutePath
+        val resolvedMime = mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+        val inferred = fileName?.takeIf { it.isNotBlank() }
+            ?.let { FormatUtils.sanitizeFileName(it) }
+            ?: FormatUtils.inferFileName(url, mimeType = resolvedMime)
+        val uniqueName = SegmentedDownloadEngine.uniqueFileName(File(saveDir), inferred)
+        val hlsDetected = isHls || HttpProbe.isHlsResource(url, resolvedMime)
+        val conns = (maxConnections ?: settingsRepository.settings.value.defaultConnections).coerceIn(1, 16)
+
+        val defaultHeaders = headers.toMutableMap()
+        if (defaultHeaders.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+            defaultHeaders["User-Agent"] = settingsRepository.settings.value.defaultUserAgent
+        }
+
+        val task = DownloadTask(
+            url = url.trim(),
+            finalUrl = url.trim(),
+            fileName = uniqueName,
+            saveDir = saveDir,
+            category = FormatUtils.classifyCategory(uniqueName, resolvedMime),
+            mimeType = resolvedMime,
+            totalBytes = knownSize,
+            maxConnections = conns,
+            status = if (startImmediately) DownloadStatus.QUEUED else DownloadStatus.PAUSED,
+            isHls = hlsDetected,
+            headers = defaultHeaders
+        )
+
+        synchronized(listLock) {
+            _tasks.value = listOf(task) + _tasks.value
+            persistNow()
+        }
+
+        if (startImmediately) {
+            schedulePending()
+        }
+        return task
+    }
+
+    fun startOrResume(taskId: String) {
+        updateTask(taskId, forcePersist = true) {
+            if (it.status == DownloadStatus.COMPLETED) return@updateTask it
+            it.copy(status = DownloadStatus.QUEUED, errorMessage = null, speedBytesPerSec = 0L)
+        }
+        schedulePending()
+    }
+
+    fun pause(taskId: String) {
+        activeJobs.remove(taskId)?.cancel()
+        updateTask(taskId, forcePersist = true) { task ->
+            if (task.status == DownloadStatus.COMPLETED) return@updateTask task
+            task.copy(
+                status = DownloadStatus.PAUSED,
+                speedBytesPerSec = 0L,
+                segments = task.segments.map { seg ->
+                    if (seg.status == SegmentStatus.RECEIVING || seg.status == SegmentStatus.CONNECTING) {
+                        seg.copy(status = SegmentStatus.PAUSED, statusMessage = "Paused", speedBytesPerSec = 0L)
+                    } else seg
+                }
+            )
+        }
+        recomputeTotalSpeed()
+        schedulePending()
+    }
+
+    fun pauseAll() {
+        val ids = _tasks.value
+            .filter {
+                it.status == DownloadStatus.DOWNLOADING ||
+                    it.status == DownloadStatus.PROBING ||
+                    it.status == DownloadStatus.QUEUED
+            }
+            .map { it.id }
+        ids.forEach { pause(it) }
+    }
+
+    fun resumeAll() {
+        synchronized(listLock) {
+            _tasks.value = _tasks.value.map { task ->
+                if (task.status == DownloadStatus.PAUSED || task.status == DownloadStatus.FAILED) {
+                    task.copy(status = DownloadStatus.QUEUED, errorMessage = null)
+                } else task
+            }
+            persistNow()
+        }
+        schedulePending()
+    }
+
+    fun setTaskSpeedLimit(taskId: String, limitKbps: Int) {
+        updateTask(taskId, forcePersist = true) { it.copy(speedLimitKbps = limitKbps.coerceAtLeast(0)) }
+    }
+
+    fun removeTask(taskId: String, deleteFile: Boolean) {
+        activeJobs.remove(taskId)?.cancel()
+        var removed: DownloadTask? = null
+        synchronized(listLock) {
+            removed = _tasks.value.firstOrNull { it.id == taskId }
+            _tasks.value = _tasks.value.filterNot { it.id == taskId }
+            persistNow()
+        }
+        if (deleteFile && removed != null) {
+            val t = removed!!
+            File(t.saveDir, t.fileName).delete()
+            File(t.saveDir, "${t.fileName}.turbodm.part").delete()
+            File(t.saveDir, ".turbodm_hls_${t.id}").deleteRecursively()
+        }
+        recomputeTotalSpeed()
+        schedulePending()
+    }
+
+    fun clearCompleted() {
+        synchronized(listLock) {
+            _tasks.value = _tasks.value.filterNot { it.status == DownloadStatus.COMPLETED }
+            persistNow()
+        }
+    }
+
+    private fun schedulePending() {
+        val settings = settingsRepository.settings.value
+        if (settings.wifiOnly && !isOnWifi()) {
+            return
+        }
+        val maxConcurrent = settings.maxConcurrentDownloads.coerceIn(1, 5)
+        val availableSlots = (maxConcurrent - activeJobs.size).coerceAtLeast(0)
+        if (availableSlots == 0) return
+
+        val candidates = _tasks.value
+            .filter { it.status == DownloadStatus.QUEUED && !activeJobs.containsKey(it.id) }
+            .take(availableSlots)
+
+        if (candidates.isNotEmpty()) {
+            DownloadForegroundService.start(context)
+        }
+
+        candidates.forEach { task ->
+            val job = scope.launch {
+                runTask(task)
+            }
+            activeJobs[task.id] = job
+            job.invokeOnCompletion {
+                activeJobs.remove(task.id)
+                recomputeTotalSpeed()
+                schedulePending()
+            }
+        }
+    }
+
+    private suspend fun runTask(task: DownloadTask) {
+        try {
+            val result = if (task.isHls) {
+                hlsEngine.download(task, globalSpeedLimiter) { updated ->
+                    applyProgress(updated)
+                }
+            } else {
+                segmentedEngine.download(task, globalSpeedLimiter) { updated ->
+                    applyProgress(updated)
+                }
+            }
+
+            if (result.status == DownloadStatus.COMPLETED) {
+                val exportedUri = MediaStoreExporter.exportToPublicDownloads(context, result)
+                val finalTask = if (exportedUri != null) {
+                    result.copy(exportedUri = exportedUri)
+                } else {
+                    result
+                }
+                applyProgress(finalTask, forcePersist = true)
+                DownloadForegroundService.notifyCompleted(context, finalTask)
+            }
+        } catch (_: CancellationException) {
+            // Already handled as PAUSED
+        }
+    }
+
+    private fun applyProgress(updated: DownloadTask, forcePersist: Boolean = false) {
+        val shouldPersist = forcePersist ||
+            updated.status == DownloadStatus.COMPLETED ||
+            updated.status == DownloadStatus.FAILED ||
+            updated.status == DownloadStatus.PAUSED ||
+            updated.status == DownloadStatus.PROBING ||
+            shouldThrottlePersist(updated.id)
+
+        synchronized(listLock) {
+            if (_tasks.value.none { it.id == updated.id }) return
+            _tasks.value = _tasks.value.map { if (it.id == updated.id) updated else it }
+            if (shouldPersist) {
+                persistNow()
+            }
+        }
+        recomputeTotalSpeed()
+    }
+
+    private fun updateTask(
+        taskId: String,
+        forcePersist: Boolean = false,
+        transform: (DownloadTask) -> DownloadTask
+    ) {
+        synchronized(listLock) {
+            _tasks.value = _tasks.value.map { if (it.id == taskId) transform(it) else it }
+            if (forcePersist) persistNow()
+        }
+    }
+
+    private fun shouldThrottlePersist(taskId: String): Boolean {
+        val now = System.currentTimeMillis()
+        val prev = lastPersistMap[taskId] ?: 0L
+        return if (now - prev >= 1500L) {
+            lastPersistMap[taskId] = now
+            true
+        } else false
+    }
+
+    private fun persistNow() {
+        taskRepository.saveAll(_tasks.value)
+    }
+
+    private fun recomputeTotalSpeed() {
+        _totalSpeedBytesPerSec.value = _tasks.value
+            .filter { it.status == DownloadStatus.DOWNLOADING }
+            .sumOf { it.speedBytesPerSec }
+    }
+
+    private fun isOnWifi(): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+}

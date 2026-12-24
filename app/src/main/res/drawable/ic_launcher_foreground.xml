@@ -1,0 +1,24 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Segmented speed bars symbolizing multi-part parallel downloading -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M28,28h14v12h-14z" />
+    <path
+        android:fillColor="#0EA5E9"
+        android:pathData="M47,28h14v12h-14z" />
+    <path
+        android:fillColor="#22D3EE"
+        android:pathData="M66,28h14v12h-14z" />
+    <!-- Crisp downward arrow -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M48,44h12v18h10l-16,18l-16,-18h10z" />
+    <!-- Bottom tray -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M28,82h52v5h-52z" />
+</vector>

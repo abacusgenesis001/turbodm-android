@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">TurboDM</string>
+    <string name="notification_channel_active">Active Downloads</string>
+    <string name="notification_channel_completed">Completed Downloads</string>
+    <string name="notification_channel_active_desc">Live progress and controls for running downloads</string>
+    <string name="notification_channel_completed_desc">Notifications when files finish downloading</string>
+</resources>
