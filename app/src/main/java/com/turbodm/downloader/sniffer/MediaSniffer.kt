@@ -164,7 +164,7 @@ object MediaSniffer {
             detectedType == MediaType.HLS_MASTER || detectedType == MediaType.HLS_MEDIA -> {
                 val base = FormatUtils.sanitizeFileName(cleanPageTitle ?: inferredName.substringBeforeLast('.'))
                 val suffix = if (!resolution.isNullOrBlank()) "_$resolution" else ""
-                "$base$suffix.ts"
+                "$base$suffix.mp4"
             }
             cleanPageTitle != null && inferredName.startsWith("file_") -> {
                 val fExt = inferredName.substringAfterLast('.', "bin")
@@ -174,9 +174,11 @@ object MediaSniffer {
         }
 
         val displayTitle = when {
-            detectedType == MediaType.HLS_MASTER || detectedType == MediaType.HLS_MEDIA ||
-                (detectedType == MediaType.VIDEO && inferredName.startsWith("file_")) ->
-                cleanPageTitle ?: inferredName
+            cleanPageTitle != null && (
+                detectedType == MediaType.HLS_MASTER ||
+                    detectedType == MediaType.HLS_MEDIA ||
+                    detectedType == MediaType.VIDEO
+                ) -> cleanPageTitle
             else -> inferredName
         }
 
@@ -206,7 +208,7 @@ object MediaSniffer {
 
     /**
      * JavaScript injected into the built-in browser to catch:
-     * - HTML5 `<video>`, `<audio>`, and `<source>` elements
+     * - HTML5 `<video>`, `<audio>`, and `<source>` elements (with specific page/element titles)
      * - `<a href>` downloadable links (videos, audio, executables, documents, archives) and `<a download>`
      * - Dynamically loaded `fetch()` / `XMLHttpRequest` media & file URLs
      */
@@ -221,6 +223,22 @@ object MediaSniffer {
             var downloadExtRe = /\.(mp4|webm|mkv|mov|avi|flv|wmv|m4v|3gp|mp3|m4a|aac|flac|ogg|opus|wav|wma|m3u8|mpd|apk|xapk|apks|aab|exe|msi|dmg|pkg|deb|rpm|appimage|pdf|docx?|xlsx?|pptx?|odt|ods|odp|epub|mobi|rtf|csv|zip|rar|7z|tar|gz|bz2|xz|tgz|iso|img)(\?|#|$)/i;
             var seen = {};
 
+            function bestTitle(el) {
+                try {
+                    if (el) {
+                        var direct = el.getAttribute('title') || el.getAttribute('aria-label') || el.getAttribute('data-title');
+                        if (direct && direct.trim().length > 2) return direct.trim().slice(0, 120);
+                    }
+                    var og = document.querySelector('meta[property="og:title"], meta[name="twitter:title"]');
+                    if (og && og.content && og.content.trim().length > 2) return og.content.trim().slice(0, 120);
+                    var h1 = document.querySelector('h1');
+                    if (h1 && h1.innerText && h1.innerText.trim().length > 2) return h1.innerText.trim().slice(0, 120);
+                    return (document.title || '').trim().slice(0, 120);
+                } catch (e) {
+                    return (document.title || '').trim().slice(0, 120);
+                }
+            }
+
             function report(url, mime, title, forcedName) {
                 if (!url || typeof url !== 'string') return;
                 if (url.startsWith('blob:') || url.startsWith('data:') || url.startsWith('javascript:')) return;
@@ -229,7 +247,7 @@ object MediaSniffer {
                     if (seen[abs]) return;
                     seen[abs] = true;
                     if (window.TurboDMBridge && window.TurboDMBridge.onMediaFound) {
-                        window.TurboDMBridge.onMediaFound(abs, mime || '', title || document.title || '', forcedName || '');
+                        window.TurboDMBridge.onMediaFound(abs, mime || '', title || bestTitle(null), forcedName || '');
                     }
                 } catch (e) {}
             }
@@ -239,7 +257,7 @@ object MediaSniffer {
                     // 1. HTML5 media players
                     var media = document.querySelectorAll('video, audio');
                     media.forEach(function(el) {
-                        var t = el.getAttribute('title') || document.title || '';
+                        var t = bestTitle(el);
                         var m = el.tagName === 'AUDIO' ? 'audio/mpeg' : 'video/mp4';
                         if (el.currentSrc) report(el.currentSrc, m, t, '');
                         if (el.src) report(el.src, m, t, '');
@@ -255,8 +273,8 @@ object MediaSniffer {
                         var href = a.href || '';
                         var dlAttr = a.getAttribute('download');
                         if (dlAttr !== null || downloadExtRe.test(href)) {
-                            var label = (a.textContent || '').trim().slice(0, 80);
-                            report(href, '', label || document.title || '', dlAttr || '');
+                            var label = (a.getAttribute('title') || a.textContent || '').trim().slice(0, 90);
+                            report(href, '', label || bestTitle(a), dlAttr || '');
                         }
                     }
                 } catch (e) {}
@@ -269,7 +287,7 @@ object MediaSniffer {
                     try {
                         var reqUrl = (typeof resource === 'string') ? resource : (resource && resource.url);
                         if (reqUrl && downloadExtRe.test(reqUrl)) {
-                            report(reqUrl, '', document.title || '', '');
+                            report(reqUrl, '', bestTitle(null), '');
                         }
                     } catch (e) {}
                     return origFetch.apply(this, arguments).then(function(resp) {
@@ -279,7 +297,7 @@ object MediaSniffer {
                             if (/^(video|audio)\//i.test(ct) ||
                                 /mpegurl|dash\+xml|pdf|android\.package-archive|msdownload|x-msi|diskimage|debian|zip|rar|7z|octet-stream/i.test(ct) ||
                                 /attachment/i.test(cd)) {
-                                report(resp.url || '', ct, document.title || '', '');
+                                report(resp.url || '', ct, bestTitle(null), '');
                             }
                         } catch (e) {}
                         return resp;
@@ -292,7 +310,7 @@ object MediaSniffer {
             XMLHttpRequest.prototype.open = function(method, url) {
                 try {
                     if (url && typeof url === 'string' && downloadExtRe.test(url)) {
-                        report(url, '', document.title || '', '');
+                        report(url, '', bestTitle(null), '');
                     }
                 } catch (e) {}
                 return origOpen.apply(this, arguments);

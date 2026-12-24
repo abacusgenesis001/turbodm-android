@@ -219,6 +219,34 @@ class SegmentedDownloadEngineTest {
     }
 
     @Test
+    fun hlsEngine_remuxesToMp4WhenRemuxerSucceeds() = runTest {
+        val engine = HlsDownloadEngine(
+            client = OkHttpClient(),
+            remuxer = { input, outputMp4 ->
+                // Simulate native MediaMuxer output producing a valid > 1 KB seek-indexed MP4.
+                val bytes = input.readBytes()
+                outputMp4.writeBytes(bytes)
+                true
+            }
+        )
+        val task = DownloadTask(
+            url = "http://127.0.0.1:$port/hls/master.m3u8",
+            fileName = "movie_1080p.m3u8",
+            saveDir = tempDir.absolutePath,
+            maxConnections = 4,
+            isHls = true
+        )
+
+        val result = engine.download(task) {}
+        assertEquals(DownloadStatus.COMPLETED, result.status)
+        assertTrue(result.fileName.endsWith(".mp4"))
+        assertEquals("video/mp4", result.mimeType)
+        val outFile = File(result.saveDir, result.fileName)
+        assertTrue(outFile.exists())
+        assertArrayEquals(hlsExpected, outFile.readBytes())
+    }
+
+    @Test
     fun taskRepository_persistsSegmentsAndNormalizesInFlightStatusToPaused() {
         val store = File(tempDir, "queue.json")
         val repo = TaskRepository(store)

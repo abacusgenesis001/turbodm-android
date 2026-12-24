@@ -33,7 +33,10 @@ import java.util.concurrent.atomic.AtomicReference
  * - Supports AES-128 encrypted HLS playlists and fMP4 `#EXT-X-MAP` init segments
  * - Merges cleanly into a single playable video file
  */
-class HlsDownloadEngine(private val client: OkHttpClient) {
+class HlsDownloadEngine(
+    private val client: OkHttpClient,
+    private val remuxer: ((inputFile: File, outputMp4: File) -> Boolean)? = null
+) {
 
     suspend fun download(
         initialTask: DownloadTask,
@@ -259,12 +262,35 @@ class HlsDownloadEngine(private val client: OkHttpClient) {
                 }
             }
 
+            var finalFile = outputFile
+            var finalName = outputName
+            var finalMime = task.mimeType
+
+            // Remux concatenated MPEG-TS into a seek-indexed MP4 container so +5s/+10s seeking works cleanly.
+            if (remuxer != null && outputExt == "ts") {
+                val mp4CandidateName = SegmentedDownloadEngine.uniqueFileName(
+                    dir,
+                    outputName.substringBeforeLast('.') + ".mp4"
+                )
+                val mp4File = File(dir, mp4CandidateName)
+                val ok = runCatching { remuxer.invoke(outputFile, mp4File) }.getOrDefault(false)
+                if (ok && mp4File.exists() && mp4File.length() > 1024L) {
+                    runCatching { outputFile.delete() }
+                    finalFile = mp4File
+                    finalName = mp4CandidateName
+                    finalMime = "video/mp4"
+                } else {
+                    runCatching { mp4File.delete() }
+                }
+            }
+
             // Clean up temp chunk directory.
             tempDir.deleteRecursively()
 
-            val finalSize = outputFile.length()
+            val finalSize = finalFile.length()
             val completed = task.copy(
-                fileName = outputName,
+                fileName = finalName,
+                mimeType = finalMime,
                 totalBytes = finalSize,
                 downloadedBytes = finalSize,
                 hlsCompletedSegments = totalSegments,

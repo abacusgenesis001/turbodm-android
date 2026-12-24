@@ -84,7 +84,7 @@ fun DownloadsScreen(
     onPauseTask: (String) -> Unit,
     onResumeTask: (String) -> Unit,
     onOpenTask: (DownloadTask) -> Unit,
-    onDeleteTask: (String) -> Unit,
+    onDeleteTask: (taskId: String, deleteFile: Boolean) -> Unit,
     onPauseAll: () -> Unit,
     onResumeAll: () -> Unit,
     onClearCompleted: () -> Unit,
@@ -92,6 +92,37 @@ fun DownloadsScreen(
 ) {
     var selectedFilter by remember { mutableStateOf(QueueFilter.ALL) }
     var menuExpanded by remember { mutableStateOf(false) }
+    var pendingDeleteTask by remember { mutableStateOf<DownloadTask?>(null) }
+
+    pendingDeleteTask?.let { target ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { pendingDeleteTask = null },
+            title = { Text("Delete download?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("Do you also want to delete \"${target.fileName}\" from your phone's storage (Downloads/TurboDM)?")
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(
+                    onClick = {
+                        pendingDeleteTask = null
+                        onDeleteTask(target.id, false)
+                    }
+                ) {
+                    Text("List only")
+                }
+            },
+            confirmButton = {
+                androidx.compose.material3.Button(
+                    onClick = {
+                        pendingDeleteTask = null
+                        onDeleteTask(target.id, true)
+                    }
+                ) {
+                    Text("Delete from device")
+                }
+            }
+        )
+    }
 
     val filtered = remember(tasks, selectedFilter) {
         when (selectedFilter) {
@@ -251,7 +282,7 @@ fun DownloadsScreen(
                             onPause = { onPauseTask(task.id) },
                             onResume = { onResumeTask(task.id) },
                             onOpen = { onOpenTask(task) },
-                            onDelete = { onDeleteTask(task.id) }
+                            onDelete = { pendingDeleteTask = task }
                         )
                     }
                 }

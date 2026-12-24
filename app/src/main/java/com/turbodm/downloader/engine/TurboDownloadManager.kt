@@ -7,6 +7,7 @@ import com.turbodm.downloader.data.DetectedMedia
 import com.turbodm.downloader.data.DownloadStatus
 import com.turbodm.downloader.data.DownloadTask
 import com.turbodm.downloader.data.FormatUtils
+import com.turbodm.downloader.data.MediaType
 import com.turbodm.downloader.data.SegmentStatus
 import com.turbodm.downloader.data.SettingsRepository
 import com.turbodm.downloader.data.TaskRepository
@@ -23,6 +24,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -35,7 +37,10 @@ class TurboDownloadManager(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val probe = HttpProbe(client)
     private val segmentedEngine = SegmentedDownloadEngine(client, probe)
-    private val hlsEngine = HlsDownloadEngine(client)
+    private val hlsEngine = HlsDownloadEngine(
+        client = client,
+        remuxer = { input, outputMp4 -> TsToMp4Remuxer.remux(input, outputMp4) }
+    )
     private val globalSpeedLimiter = SpeedLimiter(settingsRepository.settings.value.globalSpeedLimitKbps)
 
     private val _tasks = MutableStateFlow(taskRepository.loadAll())
@@ -49,6 +54,7 @@ class TurboDownloadManager(
 
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val lastPersistMap = ConcurrentHashMap<String, Long>()
+    private val probedMediaUrls = ConcurrentHashMap.newKeySet<String>()
     private val listLock = Any()
 
     init {
@@ -67,7 +73,7 @@ class TurboDownloadManager(
     suspend fun fetchHlsVariants(url: String, headers: Map<String, String> = emptyMap()): List<HlsVariant> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val builder = okhttp3.Request.Builder().url(url)
+                val builder = Request.Builder().url(url)
                 headers.forEach { (k, v) ->
                     if (k.isNotBlank() && v.isNotBlank()) builder.header(k, v)
                 }
@@ -85,11 +91,135 @@ class TurboDownloadManager(
     fun recordDetectedMedia(media: DetectedMedia) {
         val current = _detectedMedia.value
         if (current.any { it.url == media.url }) return
-        _detectedMedia.value = (listOf(media) + current).take(50)
+        val shouldProbe = media.estimatedSize <= 0L && probedMediaUrls.add(media.url)
+        val initial = if (shouldProbe) media.copy(sizeChecking = true) else media
+        _detectedMedia.value = (listOf(initial) + current).take(60)
+        if (shouldProbe) {
+            scope.launch { enrichDetectedMedia(initial) }
+        }
     }
 
     fun clearDetectedMedia() {
         _detectedMedia.value = emptyList()
+        probedMediaUrls.clear()
+    }
+
+    private fun updateDetectedMedia(url: String, transform: (DetectedMedia) -> DetectedMedia) {
+        _detectedMedia.value = _detectedMedia.value.map {
+            if (it.url == url) transform(it) else it
+        }
+    }
+
+    /**
+     * Fetches exact file size (MBs), server filename, and (for HLS streams) duration + resolution
+     * + estimated size in the background so the grabber displays specific video info.
+     */
+    private suspend fun enrichDetectedMedia(media: DetectedMedia) {
+        try {
+            val isHls = media.mediaType == MediaType.HLS_MASTER ||
+                media.mediaType == MediaType.HLS_MEDIA ||
+                HttpProbe.isHlsResource(media.url, media.mimeType)
+
+            if (isHls) {
+                val info = probeHlsInfo(media.url, media.headers)
+                updateDetectedMedia(media.url) { cur ->
+                    val resSuffix = info?.resolution?.substringAfter('x')?.takeIf { it.isNotBlank() }?.let { "_${it}p" }.orEmpty()
+                    val baseName = cur.fileName.substringBeforeLast('.')
+                    val nextName = if (resSuffix.isNotEmpty() && !baseName.endsWith(resSuffix)) {
+                        FormatUtils.sanitizeFileName("$baseName$resSuffix.mp4")
+                    } else {
+                        cur.fileName
+                    }
+                    cur.copy(
+                        estimatedSize = info?.estimatedBytes ?: cur.estimatedSize,
+                        resolution = info?.resolution ?: cur.resolution,
+                        durationSec = info?.durationSec ?: cur.durationSec,
+                        fileName = nextName,
+                        sizeChecking = false
+                    )
+                }
+            } else {
+                val probed = runCatching { probe.probe(media.url, media.headers) }.getOrNull()
+                updateDetectedMedia(media.url) { cur ->
+                    if (probed == null) {
+                        cur.copy(sizeChecking = false)
+                    } else {
+                        val serverName = probed.fileName.takeIf {
+                            it.isNotBlank() && !it.startsWith("file_") && !it.endsWith(".bin")
+                        }
+                        val preferredName = when {
+                            cur.fileName.startsWith("file_") && serverName != null -> serverName
+                            serverName != null && serverName.length > cur.fileName.length -> serverName
+                            else -> cur.fileName
+                        }
+                        cur.copy(
+                            estimatedSize = if (probed.contentLength > 0L) probed.contentLength else cur.estimatedSize,
+                            mimeType = probed.mimeType.ifBlank { cur.mimeType },
+                            fileName = preferredName,
+                            sizeChecking = false
+                        )
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            updateDetectedMedia(media.url) { it.copy(sizeChecking = false) }
+        }
+    }
+
+    private data class HlsInfo(
+        val estimatedBytes: Long,
+        val resolution: String?,
+        val durationSec: Double
+    )
+
+    private fun probeHlsInfo(url: String, headers: Map<String, String>): HlsInfo? {
+        fun fetchText(u: String): String? = runCatching {
+            val b = Request.Builder().url(u)
+            headers.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) b.header(k, v) }
+            client.newCall(b.build()).execute().use { r ->
+                if (!r.isSuccessful) null else r.body?.string()
+            }
+        }.getOrNull()
+
+        var targetUrl = url
+        var bandwidth = 0L
+        var resolution: String? = null
+        val rootText = fetchText(targetUrl) ?: return null
+        var parsed = HlsParser.parse(rootText, targetUrl)
+
+        if (parsed is HlsPlaylist.Master) {
+            val best = parsed.variants.firstOrNull() ?: return null
+            targetUrl = best.url
+            bandwidth = best.bandwidth
+            resolution = best.resolution
+            val subText = fetchText(targetUrl) ?: return null
+            parsed = HlsParser.parse(subText, targetUrl)
+        }
+
+        val media = parsed as? HlsPlaylist.Media ?: return null
+        if (media.segments.isEmpty()) return null
+        val totalDuration = media.segments.sumOf { it.durationSec }
+
+        var estimatedBytes = if (bandwidth > 0L && totalDuration > 0.0) {
+            ((bandwidth.toDouble() * totalDuration) / 8.0).toLong()
+        } else {
+            -1L
+        }
+
+        // If master bandwidth wasn't declared, sample a single segment to estimate total MBs.
+        if (estimatedBytes <= 0L) {
+            val sampleSeg = media.segments[media.segments.size / 2]
+            val sampleSize = runCatching { probe.probe(sampleSeg.url, headers).contentLength }.getOrDefault(-1L)
+            if (sampleSize > 0L) {
+                estimatedBytes = sampleSize * media.segments.size
+            }
+        }
+
+        return HlsInfo(
+            estimatedBytes = estimatedBytes,
+            resolution = resolution,
+            durationSec = totalDuration
+        )
     }
 
     fun enqueue(
@@ -203,10 +333,10 @@ class TurboDownloadManager(
             persistNow()
         }
         if (deleteFile && removed != null) {
-            val t = removed!!
-            File(t.saveDir, t.fileName).delete()
-            File(t.saveDir, "${t.fileName}.turbodm.part").delete()
-            File(t.saveDir, ".turbodm_hls_${t.id}").deleteRecursively()
+            val target = removed!!
+            scope.launch {
+                MediaStoreExporter.deleteExportedFile(context, target)
+            }
         }
         recomputeTotalSpeed()
         schedulePending()
@@ -262,7 +392,9 @@ class TurboDownloadManager(
             }
 
             if (result.status == DownloadStatus.COMPLETED) {
-                val exportedUri = MediaStoreExporter.exportToPublicDownloads(context, result)
+                val exportedUri = runCatching {
+                    MediaStoreExporter.exportToPublicDownloads(context, result)
+                }.getOrNull()
                 val finalTask = if (exportedUri != null) {
                     result.copy(exportedUri = exportedUri)
                 } else {
@@ -273,6 +405,15 @@ class TurboDownloadManager(
             }
         } catch (_: CancellationException) {
             // Already handled as PAUSED
+        } catch (t: Throwable) {
+            applyProgress(
+                task.copy(
+                    status = DownloadStatus.FAILED,
+                    speedBytesPerSec = 0L,
+                    errorMessage = t.message ?: "Unexpected download error"
+                ),
+                forcePersist = true
+            )
         }
     }
 

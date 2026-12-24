@@ -203,24 +203,31 @@ class DownloadForegroundService : Service() {
         }
 
         fun notifyCompleted(context: Context, task: DownloadTask) {
-            ensureChannels(context)
-            val openIntent = MediaStoreExporter.buildOpenIntent(context, task) ?: Intent(context, MainActivity::class.java)
-            val pending = PendingIntent.getActivity(
-                context,
-                task.id.hashCode(),
-                openIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            val notification = NotificationCompat.Builder(context, CHANNEL_COMPLETED)
-                .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                .setContentTitle("Download complete")
-                .setContentText("${task.fileName} (${FormatUtils.formatBytes(task.downloadedBytes)})")
-                .setAutoCancel(true)
-                .setContentIntent(pending)
-                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-                .build()
-            nm.notify(task.id.hashCode(), notification)
+            try {
+                ensureChannels(context)
+                val openIntent = MediaStoreExporter.buildOpenIntent(context, task)
+                    ?: Intent(context, MainActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    }
+                val pending = PendingIntent.getActivity(
+                    context,
+                    task.id.hashCode(),
+                    openIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val notification = NotificationCompat.Builder(context, CHANNEL_COMPLETED)
+                    .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setContentTitle("Download complete")
+                    .setContentText("${task.fileName} (${FormatUtils.formatBytes(task.downloadedBytes)})")
+                    .setAutoCancel(true)
+                    .setContentIntent(pending)
+                    .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                    .build()
+                nm.notify(task.id.hashCode(), notification)
+            } catch (_: Exception) {
+                // Never crash app if notification permission denied or OEM restricts PendingIntent
+            }
         }
     }
 }

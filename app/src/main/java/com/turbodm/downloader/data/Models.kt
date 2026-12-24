@@ -134,6 +134,8 @@ data class DetectedMedia(
     val mediaType: MediaType,
     val estimatedSize: Long = -1L,
     val resolution: String? = null,
+    val durationSec: Double? = null,
+    val sizeChecking: Boolean = false,
     val headers: Map<String, String> = emptyMap(),
     val sourcePageUrl: String? = null,
     val timestamp: Long = System.currentTimeMillis()

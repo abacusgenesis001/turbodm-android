@@ -211,7 +211,14 @@ class MainActivity : ComponentActivity() {
                                     onPauseTask = { app.downloadManager.pause(it) },
                                     onResumeTask = { app.downloadManager.startOrResume(it) },
                                     onOpenTask = { openTaskFile(it) },
-                                    onDeleteTask = { app.downloadManager.removeTask(it, deleteFile = true) },
+                                    onDeleteTask = { id, deleteFile ->
+                                        app.downloadManager.removeTask(id, deleteFile = deleteFile)
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar(
+                                                if (deleteFile) "Deleted from device storage" else "Removed from list"
+                                            )
+                                        }
+                                    },
                                     onPauseAll = { app.downloadManager.pauseAll() },
                                     onResumeAll = { app.downloadManager.resumeAll() },
                                     onClearCompleted = { app.downloadManager.clearCompleted() },
@@ -281,6 +288,11 @@ class MainActivity : ComponentActivity() {
                         onDelete = { deleteFile ->
                             app.downloadManager.removeTask(detailTask.id, deleteFile)
                             selectedTaskId = null
+                            scope.launch {
+                                snackbarHostState.showSnackbar(
+                                    if (deleteFile) "Deleted from device storage" else "Removed from list"
+                                )
+                            }
                         },
                         onSetSpeedLimit = { kbps ->
                             app.downloadManager.setTaskSpeedLimit(detailTask.id, kbps)

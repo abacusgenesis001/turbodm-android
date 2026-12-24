@@ -192,24 +192,60 @@ fun DetectedMediaSheet(
                                         modifier = Modifier.size(26.dp)
                                     )
                                     Spacer(Modifier.width(10.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Text(
                                             text = media.title,
                                             fontWeight = FontWeight.SemiBold,
                                             fontSize = 13.sp,
-                                            maxLines = 1,
+                                            maxLines = 2,
                                             overflow = TextOverflow.Ellipsis
                                         )
-                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        if (media.fileName != media.title) {
+                                            Text(
+                                                text = media.fileName,
+                                                fontSize = 10.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
                                             Text(
                                                 media.mediaType.badge,
                                                 fontSize = 10.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 color = tint
                                             )
-                                            if (media.estimatedSize > 0) {
+                                            when {
+                                                media.estimatedSize > 0 -> Text(
+                                                    text = if (isHls) "~${FormatUtils.formatBytes(media.estimatedSize)}"
+                                                    else FormatUtils.formatBytes(media.estimatedSize),
+                                                    fontSize = 11.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = EmeraldDone
+                                                )
+                                                media.sizeChecking -> Text(
+                                                    text = "Checking size...",
+                                                    fontSize = 10.sp,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                            media.resolution?.substringAfter('x')?.takeIf { it.isNotBlank() }?.let { h ->
                                                 Text(
-                                                    FormatUtils.formatBytes(media.estimatedSize),
+                                                    text = "${h}p",
+                                                    fontSize = 10.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    color = CyanPrimary
+                                                )
+                                            }
+                                            media.durationSec?.takeIf { it > 0.0 }?.let { dur ->
+                                                Text(
+                                                    text = FormatUtils.formatEta(dur.toLong()),
                                                     fontSize = 10.sp,
                                                     fontFamily = FontFamily.Monospace,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -269,23 +305,46 @@ fun DetectedMediaSheet(
                                     ) {
                                         Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(4.dp))
-                                        Text(if (isHls) "Download Best" else "Download", fontSize = 12.sp)
+                                        Text(
+                                            when {
+                                                isHls && media.estimatedSize > 0 ->
+                                                    "Download (~${FormatUtils.formatBytes(media.estimatedSize)})"
+                                                media.estimatedSize > 0 ->
+                                                    "Download (${FormatUtils.formatBytes(media.estimatedSize)})"
+                                                isHls -> "Download Best"
+                                                else -> "Download"
+                                            },
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
                                 }
 
                                 if (loadedVariants != null && loadedVariants.isNotEmpty()) {
                                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                         loadedVariants.forEach { variant ->
-                                            val suffix = variant.resolution?.let { "_$it" } ?: "_${variant.bandwidth / 1000}k"
+                                            val suffix = variant.resolution?.substringAfter('x')?.takeIf { it.isNotBlank() }?.let { "_${it}p" }
+                                                ?: "_${variant.bandwidth / 1000}k"
                                             val base = media.fileName.substringBeforeLast('.')
-                                            val variantFileName = FormatUtils.sanitizeFileName("$base$suffix.ts")
+                                            val variantFileName = FormatUtils.sanitizeFileName("$base$suffix.mp4")
+                                            val estVariantSize = if (variant.bandwidth > 0 && (media.durationSec ?: 0.0) > 0.0) {
+                                                ((variant.bandwidth.toDouble() * media.durationSec!!) / 8.0).toLong()
+                                            } else {
+                                                -1L
+                                            }
                                             OutlinedButton(
                                                 onClick = { onDownloadMedia(media, variant.url, variantFileName) },
                                                 modifier = Modifier.fillMaxWidth()
                                             ) {
                                                 Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(15.dp))
                                                 Spacer(Modifier.width(6.dp))
-                                                Text(variant.label, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                                                Text(
+                                                    text = if (estVariantSize > 0) "${variant.label} • ~${FormatUtils.formatBytes(estVariantSize)}"
+                                                    else variant.label,
+                                                    fontSize = 12.sp,
+                                                    fontFamily = FontFamily.Monospace
+                                                )
                                             }
                                         }
                                     }

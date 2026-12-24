@@ -61,7 +61,7 @@ class FormatAndSnifferTest {
         )
         assertNotNull(hls)
         assertEquals(MediaType.HLS_MASTER, hls?.mediaType)
-        assertTrue(hls!!.fileName.endsWith(".ts"))
+        assertTrue(hls!!.fileName.endsWith(".mp4"))
 
         assertEquals(MediaType.AUDIO, MediaSniffer.inspect("https://audio.example.org/track.mp3")?.mediaType)
         assertEquals(MediaType.AUDIO, MediaSniffer.inspect("https://audio.example.org/lossless.flac")?.mediaType)

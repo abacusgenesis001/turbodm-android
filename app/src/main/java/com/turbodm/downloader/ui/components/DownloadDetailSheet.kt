@@ -33,6 +33,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
@@ -66,6 +70,38 @@ fun DownloadDetailSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    var confirmDelete by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+
+    if (confirmDelete) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Delete download?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("Choose whether to also permanently delete \"${task.fileName}\" from your phone's storage (Downloads/TurboDM).")
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(
+                    onClick = {
+                        confirmDelete = false
+                        onDelete(false)
+                    }
+                ) {
+                    Text("List only")
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmDelete = false
+                        onDelete(true)
+                    }
+                ) {
+                    Text("Delete from device")
+                }
+            }
+        )
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -191,11 +227,11 @@ fun DownloadDetailSheet(
                 }
 
                 OutlinedButton(
-                    onClick = { onDelete(true) }
+                    onClick = { confirmDelete = true }
                 ) {
                     Icon(
                         Icons.Default.Delete,
-                        contentDescription = "Delete",
+                        contentDescription = "Delete from device",
                         tint = CoralError,
                         modifier = Modifier.size(18.dp)
                     )
