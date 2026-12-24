@@ -105,13 +105,40 @@ fun SettingsScreen(
             )
         }
 
-        SettingsSection("Video Grabber & Browser") {
+        SettingsSection("Browser, Ad Shield & Universal Grabber") {
             SwitchRow(
-                title = "Auto-detect videos & streams",
-                subtitle = "Sniff MP4, WebM, MKV, MP3, and HLS (.m3u8) while browsing",
+                title = "Block ads & trackers",
+                subtitle = "Remove banner ads, ad networks, video ads & cosmetic clutter",
+                checked = settings.adBlockEnabled,
+                onCheckedChange = { checked -> onUpdate { it.copy(adBlockEnabled = checked) } }
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+            SwitchRow(
+                title = "Block click-ads & pop-unders",
+                subtitle = "Stop window.open popups and invisible click-trap overlays",
+                checked = settings.popupBlockEnabled,
+                onCheckedChange = { checked -> onUpdate { it.copy(popupBlockEnabled = checked) } }
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+            SwitchRow(
+                title = "Auto-detect videos & all downloads",
+                subtitle = "Sniff videos, HLS, audio, APKs/EXEs, PDFs/docs & archives",
                 checked = settings.autoSniffer,
                 onCheckedChange = { checked -> onUpdate { it.copy(autoSniffer = checked) } }
             )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Default search engine", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    com.turbodm.downloader.data.SearchEngine.entries.forEach { engine ->
+                        FilterChip(
+                            selected = settings.searchEngine == engine,
+                            onClick = { onUpdate { it.copy(searchEngine = engine) } },
+                            label = { Text(engine.label, fontSize = 11.sp) }
+                        )
+                    }
+                }
+            }
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
             SwitchRow(
                 title = "Desktop mode browser",

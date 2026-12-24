@@ -147,12 +147,25 @@ object FormatUtils {
             "audio/flac" -> "flac"
             "audio/wav", "audio/x-wav" -> "wav"
             "application/pdf" -> "pdf"
+            "application/msword" -> "doc"
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> "docx"
+            "application/vnd.ms-excel" -> "xls"
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" -> "xlsx"
+            "application/vnd.ms-powerpoint" -> "ppt"
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation" -> "pptx"
+            "application/epub+zip" -> "epub"
             "application/zip" -> "zip"
             "application/x-rar-compressed", "application/vnd.rar" -> "rar"
             "application/x-7z-compressed" -> "7z"
             "application/gzip", "application/x-gzip" -> "gz"
             "application/x-tar" -> "tar"
+            "application/x-iso9660-image" -> "iso"
             "application/vnd.android.package-archive" -> "apk"
+            "application/x-msdownload", "application/x-dosexec", "application/x-executable" -> "exe"
+            "application/x-msi" -> "msi"
+            "application/x-apple-diskimage" -> "dmg"
+            "application/x-debian-package" -> "deb"
+            "application/x-rpm" -> "rpm"
             "application/vnd.apple.mpegurl", "application/x-mpegurl" -> "m3u8"
             "application/dash+xml" -> "mpd"
             "image/jpeg" -> "jpg"
@@ -169,9 +182,9 @@ object FormatUtils {
         return when {
             mime.startsWith("video/") || ext in VIDEO_EXTS -> DownloadCategory.VIDEO
             mime.startsWith("audio/") || ext in AUDIO_EXTS -> DownloadCategory.MUSIC
-            mime == "application/vnd.android.package-archive" || ext in PROGRAM_EXTS -> DownloadCategory.PROGRAM
+            mime in PROGRAM_MIMES || ext in PROGRAM_EXTS -> DownloadCategory.PROGRAM
             ext in COMPRESSED_EXTS || mime in COMPRESSED_MIMES -> DownloadCategory.COMPRESSED
-            ext in DOC_EXTS || mime == "application/pdf" || mime.startsWith("text/") -> DownloadCategory.DOCUMENT
+            ext in DOC_EXTS || mime in DOC_MIMES || mime.startsWith("text/csv") -> DownloadCategory.DOCUMENT
             else -> DownloadCategory.OTHER
         }
     }
@@ -191,15 +204,36 @@ object FormatUtils {
 
     private val VIDEO_EXTS = setOf("mp4", "mkv", "webm", "mov", "avi", "flv", "wmv", "3gp", "ts", "m4v", "m3u8", "mpd")
     private val AUDIO_EXTS = setOf("mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "wma")
-    private val PROGRAM_EXTS = setOf("apk", "xapk", "apks", "exe", "msi", "dmg", "deb", "rpm", "appimage", "bin")
-    private val COMPRESSED_EXTS = setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz", "tgz", "iso")
+    private val PROGRAM_EXTS = setOf("apk", "xapk", "apks", "aab", "exe", "msi", "dmg", "pkg", "deb", "rpm", "appimage", "bat", "sh", "bin")
+    private val PROGRAM_MIMES = setOf(
+        "application/vnd.android.package-archive",
+        "application/x-msdownload",
+        "application/x-dosexec",
+        "application/x-msi",
+        "application/x-apple-diskimage",
+        "application/x-debian-package",
+        "application/x-rpm",
+        "application/x-executable"
+    )
+    private val COMPRESSED_EXTS = setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz", "tgz", "iso", "img")
     private val COMPRESSED_MIMES = setOf(
         "application/zip",
         "application/x-rar-compressed",
         "application/vnd.rar",
         "application/x-7z-compressed",
         "application/gzip",
-        "application/x-tar"
+        "application/x-tar",
+        "application/x-iso9660-image"
     )
-    private val DOC_EXTS = setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "epub", "rtf", "md")
+    private val DOC_EXTS = setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "txt", "csv", "epub", "mobi", "rtf", "md")
+    private val DOC_MIMES = setOf(
+        "application/pdf",
+        "application/msword",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.ms-excel",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.ms-powerpoint",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/epub+zip"
+    )
 }

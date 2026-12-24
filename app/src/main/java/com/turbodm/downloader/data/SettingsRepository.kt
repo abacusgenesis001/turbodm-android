@@ -16,12 +16,22 @@ class SettingsRepository(context: Context) {
 
     private fun load(): AppSettings {
         val defaults = AppSettings()
+        val engineName = prefs.getString("searchEngine", defaults.searchEngine.name)
+        val searchEngine = runCatching {
+            if (engineName != null) SearchEngine.valueOf(engineName) else defaults.searchEngine
+        }.getOrDefault(defaults.searchEngine)
+
         return AppSettings(
             defaultConnections = prefs.getInt("defaultConnections", defaults.defaultConnections).coerceIn(1, 16),
             maxConcurrentDownloads = prefs.getInt("maxConcurrentDownloads", defaults.maxConcurrentDownloads).coerceIn(1, 5),
             wifiOnly = prefs.getBoolean("wifiOnly", defaults.wifiOnly),
             clipboardDetection = prefs.getBoolean("clipboardDetection", defaults.clipboardDetection),
             autoSniffer = prefs.getBoolean("autoSniffer", defaults.autoSniffer),
+            adBlockEnabled = prefs.getBoolean("adBlockEnabled", defaults.adBlockEnabled),
+            popupBlockEnabled = prefs.getBoolean("popupBlockEnabled", defaults.popupBlockEnabled),
+            adBlockAllowlist = prefs.getStringSet("adBlockAllowlist", emptySet())?.toSet().orEmpty(),
+            customBlockedDomains = prefs.getStringSet("customBlockedDomains", emptySet())?.toSet().orEmpty(),
+            searchEngine = searchEngine,
             desktopMode = prefs.getBoolean("desktopMode", defaults.desktopMode),
             darkTheme = prefs.getBoolean("darkTheme", defaults.darkTheme),
             globalSpeedLimitKbps = prefs.getInt("globalSpeedLimitKbps", defaults.globalSpeedLimitKbps).coerceAtLeast(0),
@@ -39,6 +49,11 @@ class SettingsRepository(context: Context) {
             .putBoolean("wifiOnly", next.wifiOnly)
             .putBoolean("clipboardDetection", next.clipboardDetection)
             .putBoolean("autoSniffer", next.autoSniffer)
+            .putBoolean("adBlockEnabled", next.adBlockEnabled)
+            .putBoolean("popupBlockEnabled", next.popupBlockEnabled)
+            .putStringSet("adBlockAllowlist", next.adBlockAllowlist)
+            .putStringSet("customBlockedDomains", next.customBlockedDomains)
+            .putString("searchEngine", next.searchEngine.name)
             .putBoolean("desktopMode", next.desktopMode)
             .putBoolean("darkTheme", next.darkTheme)
             .putInt("globalSpeedLimitKbps", next.globalSpeedLimitKbps)

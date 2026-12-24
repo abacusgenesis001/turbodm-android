@@ -1,5 +1,6 @@
 package com.turbodm.downloader.ui.components
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -11,17 +12,24 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.HighQuality
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -38,6 +46,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -47,13 +58,17 @@ import com.turbodm.downloader.data.DetectedMedia
 import com.turbodm.downloader.data.FormatUtils
 import com.turbodm.downloader.data.MediaType
 import com.turbodm.downloader.engine.HlsVariant
+import com.turbodm.downloader.ui.theme.AmberPause
 import com.turbodm.downloader.ui.theme.CyanPrimary
+import com.turbodm.downloader.ui.theme.EmeraldDone
 import kotlinx.coroutines.launch
 import java.net.URI
 
+private val GRAB_FILTERS = listOf("All", "Videos", "Audio", "Programs", "Docs", "Archives")
+
 /**
- * Floating "Download this video" panel listing media sniffed from websites in the built-in browser.
- * Supports expanding HLS master playlists to pick specific resolutions (1080p, 720p, 480p, etc.).
+ * Universal IDM-style grabber panel listing all sniffed files from the browser:
+ * videos, HLS/DASH streams, audio, executables/installers, documents, and archives.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -66,8 +81,15 @@ fun DetectedMediaSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
     val variantsMap = remember { mutableStateMapOf<String, List<HlsVariant>>() }
     var loadingId by remember { mutableStateOf<String?>(null) }
+    var selectedGroup by remember { mutableStateOf("All") }
+
+    val filtered = remember(mediaList, selectedGroup) {
+        if (selectedGroup == "All") mediaList
+        else mediaList.filter { it.mediaType.filterGroup == selectedGroup }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -87,7 +109,7 @@ fun DetectedMediaSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    "Detected Media (${mediaList.size})",
+                    "Detected Downloads (${mediaList.size})",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
@@ -100,14 +122,34 @@ fun DetectedMediaSheet(
                 }
             }
 
-            if (mediaList.isEmpty()) {
+            if (mediaList.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    GRAB_FILTERS.forEach { group ->
+                        val count = if (group == "All") mediaList.size else mediaList.count { it.mediaType.filterGroup == group }
+                        if (group == "All" || count > 0) {
+                            FilterChip(
+                                selected = selectedGroup == group,
+                                onClick = { selectedGroup = group },
+                                label = { Text("$group ($count)", fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (filtered.isEmpty()) {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        "Play a video or open a page with media in the browser. TurboDM automatically detects MP4, WebM, MKV, MP3, and HLS (.m3u8) streams here.",
+                        "Browse any site or play a video. TurboDM automatically detects videos, HLS (.m3u8), audio (MP3/FLAC/M4A), executables (APK/EXE/MSI/DMG/DEB), documents (PDF/DOCX/EPUB), and archives (ZIP/RAR/7Z/ISO).",
                         modifier = Modifier.padding(16.dp),
                         fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -117,14 +159,21 @@ fun DetectedMediaSheet(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 420.dp),
+                        .heightIn(max = 440.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(mediaList, key = { it.id }) { media ->
-                        val isAudio = media.mediaType == MediaType.AUDIO
+                    items(filtered, key = { it.id }) { media ->
                         val isHls = media.mediaType == MediaType.HLS_MASTER || media.mediaType == MediaType.HLS_MEDIA
                         val host = runCatching { URI(media.url).host }.getOrNull().orEmpty()
                         val loadedVariants = variantsMap[media.id]
+
+                        val (icon, tint) = when (media.mediaType) {
+                            MediaType.AUDIO -> Icons.Default.AudioFile to Color(0xFFA855F7)
+                            MediaType.PROGRAM -> Icons.Default.Terminal to AmberPause
+                            MediaType.DOCUMENT -> Icons.Default.Description to EmeraldDone
+                            MediaType.ARCHIVE -> Icons.Default.FolderZip to Color(0xFF60A5FA)
+                            else -> Icons.Default.VideoFile to CyanPrimary
+                        }
 
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
@@ -137,9 +186,9 @@ fun DetectedMediaSheet(
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Icon(
-                                        imageVector = if (isAudio) Icons.Default.AudioFile else Icons.Default.VideoFile,
+                                        imageVector = icon,
                                         contentDescription = null,
-                                        tint = CyanPrimary,
+                                        tint = tint,
                                         modifier = Modifier.size(26.dp)
                                     )
                                     Spacer(Modifier.width(10.dp))
@@ -156,7 +205,7 @@ fun DetectedMediaSheet(
                                                 media.mediaType.badge,
                                                 fontSize = 10.sp,
                                                 fontWeight = FontWeight.Bold,
-                                                color = CyanPrimary
+                                                color = tint
                                             )
                                             if (media.estimatedSize > 0) {
                                                 Text(
@@ -176,6 +225,16 @@ fun DetectedMediaSheet(
                                                 )
                                             }
                                         }
+                                    }
+                                    IconButton(
+                                        onClick = { clipboard.setText(AnnotatedString(media.url)) },
+                                        modifier = Modifier.size(30.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.ContentCopy,
+                                            contentDescription = "Copy URL",
+                                            modifier = Modifier.size(15.dp)
+                                        )
                                     }
                                 }
 

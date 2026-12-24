@@ -34,7 +34,9 @@ class FormatAndSnifferTest {
         assertEquals(DownloadCategory.VIDEO, FormatUtils.classifyCategory("stream.m3u8"))
         assertEquals(DownloadCategory.MUSIC, FormatUtils.classifyCategory("song.flac"))
         assertEquals(DownloadCategory.DOCUMENT, FormatUtils.classifyCategory("manual.pdf"))
+        assertEquals(DownloadCategory.DOCUMENT, FormatUtils.classifyCategory("report.docx"))
         assertEquals(DownloadCategory.PROGRAM, FormatUtils.classifyCategory("app.apk"))
+        assertEquals(DownloadCategory.PROGRAM, FormatUtils.classifyCategory("installer.exe"))
         assertEquals(DownloadCategory.COMPRESSED, FormatUtils.classifyCategory("archive.zip"))
     }
 
@@ -45,7 +47,7 @@ class FormatAndSnifferTest {
     }
 
     @Test
-    fun mediaSniffer_detectsStreamsAndIgnoresNoise() {
+    fun mediaSniffer_detectsVideosAudioExecutablesDocumentsArchivesAndIgnoresNoise() {
         val mp4 = MediaSniffer.inspect(
             url = "https://cdn.example.org/videos/demo.mp4?exp=123",
             pageTitle = "Demo Clip"
@@ -61,14 +63,35 @@ class FormatAndSnifferTest {
         assertEquals(MediaType.HLS_MASTER, hls?.mediaType)
         assertTrue(hls!!.fileName.endsWith(".ts"))
 
-        val mp3 = MediaSniffer.inspect(
-            url = "https://audio.example.org/track.mp3"
-        )
-        assertEquals(MediaType.AUDIO, mp3?.mediaType)
+        assertEquals(MediaType.AUDIO, MediaSniffer.inspect("https://audio.example.org/track.mp3")?.mediaType)
+        assertEquals(MediaType.AUDIO, MediaSniffer.inspect("https://audio.example.org/lossless.flac")?.mediaType)
 
+        assertEquals(MediaType.PROGRAM, MediaSniffer.inspect("https://dl.example.org/app-v2.apk")?.mediaType)
+        assertEquals(MediaType.PROGRAM, MediaSniffer.inspect("https://dl.example.org/setup.exe")?.mediaType)
+        assertEquals(MediaType.PROGRAM, MediaSniffer.inspect("https://dl.example.org/tool.msi")?.mediaType)
+        assertEquals(MediaType.PROGRAM, MediaSniffer.inspect("https://dl.example.org/pkg.deb")?.mediaType)
+        assertEquals(MediaType.PROGRAM, MediaSniffer.inspect("https://dl.example.org/mac.dmg")?.mediaType)
+        assertEquals(
+            MediaType.PROGRAM,
+            MediaSniffer.inspect(
+                url = "https://dl.example.org/download?id=55",
+                mimeType = "application/x-msdownload"
+            )?.mediaType
+        )
+
+        assertEquals(MediaType.DOCUMENT, MediaSniffer.inspect("https://docs.example.org/guide.pdf")?.mediaType)
+        assertEquals(MediaType.DOCUMENT, MediaSniffer.inspect("https://docs.example.org/sheet.xlsx")?.mediaType)
+        assertEquals(MediaType.DOCUMENT, MediaSniffer.inspect("https://docs.example.org/book.epub")?.mediaType)
+
+        assertEquals(MediaType.ARCHIVE, MediaSniffer.inspect("https://files.example.org/pack.zip")?.mediaType)
+        assertEquals(MediaType.ARCHIVE, MediaSniffer.inspect("https://files.example.org/backup.7z")?.mediaType)
+        assertEquals(MediaType.ARCHIVE, MediaSniffer.inspect("https://files.example.org/linux.iso")?.mediaType)
+
+        // Ignored noise & ad servers
         assertNull(MediaSniffer.inspect("https://cdn.example.org/assets/thumb.jpg"))
         assertNull(MediaSniffer.inspect("https://cdn.example.org/js/player.js"))
         assertNull(MediaSniffer.inspect("https://doubleclick.net/ad/video.mp4"))
+        assertNull(MediaSniffer.inspect("https://popads.net/pop.mp4"))
         assertNull(MediaSniffer.inspect("https://cdn.example.org/hls/seg_00012.ts"))
     }
 }

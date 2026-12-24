@@ -177,10 +177,9 @@ class MainActivity : ComponentActivity() {
                             BrowserScreen(
                                 isVisible = selectedTab == 1,
                                 settings = settings,
+                                browserRepository = app.browserRepository,
                                 detectedMedia = detectedMedia,
-                                onToggleDesktopMode = {
-                                    app.settingsRepository.update { it.copy(desktopMode = !it.desktopMode) }
-                                },
+                                onUpdateSettings = { transform -> app.settingsRepository.update(transform) },
                                 onMediaDetected = { media ->
                                     app.downloadManager.recordDetectedMedia(media)
                                 },

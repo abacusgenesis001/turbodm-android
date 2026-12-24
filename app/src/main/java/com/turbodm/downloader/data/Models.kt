@@ -31,12 +31,22 @@ enum class SegmentStatus {
     ERROR
 }
 
-enum class MediaType(val badge: String) {
-    VIDEO("VIDEO"),
-    AUDIO("AUDIO"),
-    HLS_MASTER("HLS"),
-    HLS_MEDIA("HLS"),
-    DASH("DASH")
+enum class MediaType(val badge: String, val filterGroup: String) {
+    VIDEO("VIDEO", "Videos"),
+    AUDIO("AUDIO", "Audio"),
+    HLS_MASTER("HLS", "Videos"),
+    HLS_MEDIA("HLS", "Videos"),
+    DASH("DASH", "Videos"),
+    PROGRAM("APP/EXE", "Programs"),
+    DOCUMENT("DOC", "Docs"),
+    ARCHIVE("ARCHIVE", "Archives")
+}
+
+enum class SearchEngine(val label: String, val queryUrlPrefix: String) {
+    DUCKDUCKGO("DuckDuckGo", "https://duckduckgo.com/?q="),
+    GOOGLE("Google", "https://www.google.com/search?q="),
+    BRAVE("Brave", "https://search.brave.com/search?q="),
+    STARTPAGE("Startpage", "https://www.startpage.com/sp/search?query=")
 }
 
 data class DownloadSegment(
@@ -135,6 +145,11 @@ data class AppSettings(
     val wifiOnly: Boolean = false,
     val clipboardDetection: Boolean = true,
     val autoSniffer: Boolean = true,
+    val adBlockEnabled: Boolean = true,
+    val popupBlockEnabled: Boolean = true,
+    val adBlockAllowlist: Set<String> = emptySet(),
+    val customBlockedDomains: Set<String> = emptySet(),
+    val searchEngine: SearchEngine = SearchEngine.DUCKDUCKGO,
     val desktopMode: Boolean = false,
     val darkTheme: Boolean = true,
     val globalSpeedLimitKbps: Int = 0,
