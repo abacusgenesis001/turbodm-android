@@ -32,9 +32,23 @@ import java.util.concurrent.atomic.AtomicReference
  * - Supports AES-128 encrypted HLS playlists and fMP4 `#EXT-X-MAP` init segments
  * - Merges cleanly into a single playable video file
  */
+data class HlsRemuxResult(
+    val fileName: String,
+    val fileSize: Long,
+    val mimeType: String = "video/mp4",
+    val exportedUri: String? = null
+)
+
 class HlsDownloadEngine(
     private val client: OkHttpClient,
-    private val remuxer: ((inputFile: File, outputMp4: File) -> Boolean)? = null
+    private val remuxer: ((inputFile: File, outputMp4: File) -> Boolean)? = null,
+    private val chunkRemuxer: ((
+        chunkFiles: List<File>,
+        dir: File,
+        desiredMp4Name: String,
+        estimatedDurationUs: Long,
+        onProgress: (Int) -> Unit
+    ) -> HlsRemuxResult?)? = null
 ) {
 
     suspend fun download(
@@ -316,53 +330,122 @@ class HlsDownloadEngine(
                 return@coroutineScope failed
             }
 
-            // Merge chunks sequentially into the final video file.
+            // Finalize downloaded chunks into a single playable video file.
             task = task.copy(
                 status = DownloadStatus.MERGING,
                 speedBytesPerSec = 0L,
-                hlsCompletedSegments = totalSegments
+                hlsCompletedSegments = totalSegments,
+                mergeProgress = 0
             )
             onProgress(task)
 
-            val outputName = SegmentedDownloadEngine.uniqueFileName(dir, task.fileName)
-            val outputFile = File(dir, outputName)
-            BufferedOutputStream(FileOutputStream(outputFile), 64 * 1024).use { out ->
-                if (initFile != null && initFile.exists()) {
-                    initFile.inputStream().use { it.copyTo(out) }
-                }
-                for (seg in media.segments) {
-                    val f = segmentFile(tempDir, seg.index)
-                    if (!f.exists()) throw IOException("Missing HLS segment #${seg.index + 1}")
-                    f.inputStream().use { it.copyTo(out) }
+            val orderedChunks = media.segments.map { seg ->
+                val f = segmentFile(tempDir, seg.index)
+                if (!f.exists()) throw IOException("Missing HLS segment #${seg.index + 1}")
+                f
+            }
+            val estimatedDurationUs = (media.segments.sumOf { it.durationSec } * 1_000_000.0).toLong()
+            val desiredMp4Base = task.fileName.substringBeforeLast('.')
+            val desiredMp4Name = FormatUtils.sanitizeFileName("$desiredMp4Base.mp4")
+
+            var finalName = task.fileName
+            var finalMime = task.mimeType
+            var finalSize = 0L
+            var finalExportedUri: String? = null
+            var remuxedDirectly = false
+
+            // Fast path: 1-pass direct chunk -> MP4 remux (skips intermediate .ts concatenation AND
+            // writes directly into public Downloads/TurboDM via MediaStore fd on Android 10+).
+            if (chunkRemuxer != null && outputExt == "ts") {
+                var lastPct = -1
+                val remuxResult = runCatching {
+                    chunkRemuxer.invoke(
+                        orderedChunks,
+                        dir,
+                        desiredMp4Name,
+                        estimatedDurationUs
+                    ) { pct ->
+                        val clamped = pct.coerceIn(0, 99)
+                        if (clamped != lastPct) {
+                            lastPct = clamped
+                            task = task.copy(status = DownloadStatus.MERGING, mergeProgress = clamped)
+                            onProgress(task)
+                        }
+                    }
+                }.getOrNull()
+
+                if (remuxResult != null && remuxResult.fileSize > 1024L) {
+                    remuxedDirectly = true
+                    finalName = remuxResult.fileName
+                    finalSize = remuxResult.fileSize
+                    finalMime = remuxResult.mimeType
+                    finalExportedUri = remuxResult.exportedUri
                 }
             }
 
-            var finalFile = outputFile
-            var finalName = outputName
-            var finalMime = task.mimeType
-
-            // Remux concatenated MPEG-TS into a seek-indexed MP4 container so +5s/+10s seeking works cleanly.
-            if (remuxer != null && outputExt == "ts") {
-                val mp4CandidateName = SegmentedDownloadEngine.uniqueFileName(
-                    dir,
-                    outputName.substringBeforeLast('.') + ".mp4"
-                )
-                val mp4File = File(dir, mp4CandidateName)
-                val ok = runCatching { remuxer.invoke(outputFile, mp4File) }.getOrDefault(false)
-                if (ok && mp4File.exists() && mp4File.length() > 1024L) {
-                    runCatching { outputFile.delete() }
-                    finalFile = mp4File
-                    finalName = mp4CandidateName
-                    finalMime = "video/mp4"
+            if (!remuxedDirectly) {
+                // Concatenate chunks using a 256 KB buffer (used for fMP4 HLS or rare TS remux fallback).
+                val desiredRawName = if (outputExt == "ts" && remuxer != null) {
+                    FormatUtils.sanitizeFileName("$desiredMp4Base.ts")
                 } else {
-                    runCatching { mp4File.delete() }
+                    task.fileName
                 }
+                val outputName = SegmentedDownloadEngine.uniqueFileName(dir, desiredRawName)
+                val outputFile = File(dir, outputName)
+                val copyBuf = ByteArray(256 * 1024)
+                val totalSegCount = orderedChunks.size.coerceAtLeast(1)
+                var lastPct = -1
+                BufferedOutputStream(FileOutputStream(outputFile), 256 * 1024).use { out ->
+                    if (initFile != null && initFile.exists()) {
+                        initFile.inputStream().use { input ->
+                            while (true) {
+                                val r = input.read(copyBuf)
+                                if (r <= 0) break
+                                out.write(copyBuf, 0, r)
+                            }
+                        }
+                    }
+                    orderedChunks.forEachIndexed { idx, f ->
+                        f.inputStream().use { input ->
+                            while (true) {
+                                val r = input.read(copyBuf)
+                                if (r <= 0) break
+                                out.write(copyBuf, 0, r)
+                            }
+                        }
+                        val pct = (((idx + 1) * 100L) / totalSegCount).toInt().coerceIn(0, 99)
+                        if (pct != lastPct) {
+                            lastPct = pct
+                            task = task.copy(status = DownloadStatus.MERGING, mergeProgress = pct)
+                            onProgress(task)
+                        }
+                    }
+                }
+
+                var finalFile = outputFile
+                finalName = outputName
+                finalMime = if (outputExt == "mp4") "video/mp4" else "video/mp2t"
+
+                // Legacy file-based remux fallback (used when only `remuxer` lambda is supplied).
+                if (remuxer != null && outputExt == "ts") {
+                    val mp4CandidateName = SegmentedDownloadEngine.uniqueFileName(dir, desiredMp4Name)
+                    val mp4File = File(dir, mp4CandidateName)
+                    val ok = runCatching { remuxer.invoke(outputFile, mp4File) }.getOrDefault(false)
+                    if (ok && mp4File.exists() && mp4File.length() > 1024L) {
+                        runCatching { outputFile.delete() }
+                        finalFile = mp4File
+                        finalName = mp4CandidateName
+                        finalMime = "video/mp4"
+                    } else {
+                        runCatching { mp4File.delete() }
+                    }
+                }
+                finalSize = finalFile.length()
             }
 
             // Clean up temp chunk directory.
             tempDir.deleteRecursively()
 
-            val finalSize = finalFile.length()
             val completed = task.copy(
                 fileName = finalName,
                 mimeType = finalMime,
@@ -373,6 +456,8 @@ class HlsDownloadEngine(
                 speedBytesPerSec = 0L,
                 errorMessage = null,
                 completedAt = System.currentTimeMillis(),
+                exportedUri = finalExportedUri,
+                mergeProgress = 100,
                 segments = snapshotSegments().map {
                     it.copy(
                         status = SegmentStatus.COMPLETED,

@@ -371,7 +371,11 @@ private fun DownloadTaskCard(
                             text = when (task.status) {
                                 DownloadStatus.DOWNLOADING -> "${FormatUtils.formatPercent(task.progress)} • ${FormatUtils.formatSpeed(task.speedBytesPerSec)}"
                                 DownloadStatus.PROBING -> "Probing server..."
-                                DownloadStatus.MERGING -> "Finalizing file..."
+                                DownloadStatus.MERGING -> if (task.mergeProgress in 0..100) {
+                                    "Finalizing file... ${task.mergeProgress}%"
+                                } else {
+                                    "Finalizing file..."
+                                }
                                 DownloadStatus.QUEUED -> "Queued"
                                 DownloadStatus.PAUSED -> "Paused • ${FormatUtils.formatPercent(task.progress)}"
                                 DownloadStatus.COMPLETED -> "Completed"

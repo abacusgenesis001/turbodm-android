@@ -1,38 +1,314 @@
 package com.turbodm.downloader.engine
 
 import android.media.MediaCodec
+import android.media.MediaDataSource
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import java.io.Closeable
 import java.io.File
+import java.io.FileDescriptor
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
+
+/**
+ * Pure Kotlin timestamp normalizer for MPEG-TS -> MP4 remuxing:
+ *
+ * - Keeps a **shared** initial timestamp baseline across all tracks so legitimate initial A/V
+ *   offsets (e.g. audio starting 40ms before/after video) are preserved.
+ * - Preserves **video B-frame PTS reordering** (small backward steps inside a GOP, <= 2s)
+ *   instead of treating them as timeline resets! (Previously, shifting `trackOffsetUs` on every
+ *   B-frame steadily pushed video into slow-motion stuttering while audio played at normal speed.)
+ * - Detects genuine `#EXT-X-DISCONTINUITY` resets (large backward jump > 2s or forward jump > 10s)
+ *   and shifts all tracks into a **shared** new epoch so A/V stay locked together across splices.
+ * - Clamps tiny single-sample backward jitter on audio tracks (<= 2s) to `lastAudioPts + 1us`
+ *   without accumulating permanent drift, keeping Android's `MPEG4Writer` happy.
+ */
+class TimestampNormalizer(
+    private val discontinuityBackThresholdUs: Long = 2_000_000L,
+    private val discontinuityForwardThresholdUs: Long = 10_000_000L
+) {
+    private class TrackState(val isVideo: Boolean) {
+        var epoch: Int = 0
+        var lastRawPtsUs: Long? = null
+        var lastOutPtsUs: Long? = null
+    }
+
+    private val trackStates = mutableMapOf<Int, TrackState>()
+    private val epochOffsets = mutableListOf<Long>()
+    private var basePtsUs: Long? = null
+    private var maxGlobalOutPtsUs: Long = 0L
+
+    fun initializeBasePts(minFirstPtsUs: Long) {
+        if (basePtsUs == null) {
+            basePtsUs = minFirstPtsUs.coerceAtLeast(0L)
+            if (epochOffsets.isEmpty()) epochOffsets.add(0L)
+        }
+    }
+
+    fun registerTrack(trackId: Int, isVideo: Boolean) {
+        trackStates.putIfAbsent(trackId, TrackState(isVideo))
+    }
+
+    fun mapTimestampUs(trackId: Int, rawPtsUs: Long, isVideo: Boolean): Long {
+        val safeRaw = rawPtsUs.coerceAtLeast(0L)
+        val base = basePtsUs ?: safeRaw.also {
+            basePtsUs = it
+            if (epochOffsets.isEmpty()) epochOffsets.add(0L)
+        }
+        val state = trackStates.getOrPut(trackId) { TrackState(isVideo) }
+
+        val prevRaw = state.lastRawPtsUs
+        if (prevRaw != null) {
+            val deltaRaw = safeRaw - prevRaw
+            val isDiscontinuity =
+                deltaRaw < -discontinuityBackThresholdUs || deltaRaw > discontinuityForwardThresholdUs
+            if (isDiscontinuity) {
+                val nextEpoch = state.epoch + 1
+                if (nextEpoch >= epochOffsets.size) {
+                    val stepUs = if (state.isVideo) 33_333L else 21_333L
+                    val anchorOut = maxGlobalOutPtsUs + stepUs
+                    val newOffset = anchorOut - (safeRaw - base)
+                    epochOffsets.add(newOffset)
+                }
+                state.epoch = nextEpoch
+            }
+        }
+        state.lastRawPtsUs = safeRaw
+
+        val epochOffset = epochOffsets.getOrElse(state.epoch) { epochOffsets.lastOrNull() ?: 0L }
+        var outPts = (safeRaw - base) + epochOffset
+        if (outPts < 0L) outPts = 0L
+
+        if (!state.isVideo) {
+            // Audio (AAC/MP3) has no B-frames; MPEG4Writer rejects strictly decreasing audio PTS.
+            // Clamp only this single sample locally — NEVER accumulate a permanent drift offset.
+            val prevAudioOut = state.lastOutPtsUs
+            if (prevAudioOut != null && outPts <= prevAudioOut) {
+                outPts = prevAudioOut + 1L
+            }
+        }
+
+        state.lastOutPtsUs = outPts
+        if (outPts > maxGlobalOutPtsUs) maxGlobalOutPtsUs = outPts
+        return outPts
+    }
+}
+
+/**
+ * Pure Kotlin read-only virtual stream presenting an ordered list of HLS `.chunk` files as one
+ * contiguous seekable byte range, avoiding a full intermediate `.ts` file concatenation copy.
+ */
+class ConcatenatedFileReader(files: List<File>) : Closeable {
+
+    private val validFiles: List<File> = files.filter { it.exists() && it.length() > 0L }
+    private val prefixSums: LongArray
+    val totalSize: Long
+
+    private var openIndex: Int = -1
+    private var openRaf: RandomAccessFile? = null
+
+    init {
+        prefixSums = LongArray(validFiles.size + 1)
+        var acc = 0L
+        for (i in validFiles.indices) {
+            prefixSums[i] = acc
+            acc += validFiles[i].length()
+        }
+        prefixSums[validFiles.size] = acc
+        totalSize = acc
+    }
+
+    @Synchronized
+    fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+        if (size <= 0) return 0
+        if (position < 0L || position >= totalSize) return -1
+
+        var curPos = position
+        var remaining = minOf(size.toLong(), totalSize - position).toInt()
+        var dstOffset = offset
+        var totalRead = 0
+
+        var fileIdx = findFileIndex(curPos)
+        while (remaining > 0 && fileIdx < validFiles.size) {
+            val fileStart = prefixSums[fileIdx]
+            val fileEnd = prefixSums[fileIdx + 1]
+            val localPos = curPos - fileStart
+            val available = (fileEnd - curPos).toInt().coerceAtMost(remaining)
+            val raf = ensureOpen(fileIdx)
+            raf.seek(localPos)
+            val n = raf.read(buffer, dstOffset, available)
+            if (n <= 0) break
+            totalRead += n
+            dstOffset += n
+            curPos += n
+            remaining -= n
+            if (curPos >= fileEnd) fileIdx++
+        }
+
+        return if (totalRead == 0) -1 else totalRead
+    }
+
+    private fun findFileIndex(position: Long): Int {
+        var lo = 0
+        var hi = validFiles.size - 1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (position < prefixSums[mid]) {
+                hi = mid - 1
+            } else if (position >= prefixSums[mid + 1]) {
+                lo = mid + 1
+            } else {
+                return mid
+            }
+        }
+        return lo.coerceIn(0, (validFiles.size - 1).coerceAtLeast(0))
+    }
+
+    private fun ensureOpen(index: Int): RandomAccessFile {
+        if (openIndex == index && openRaf != null) return openRaf!!
+        runCatching { openRaf?.close() }
+        val raf = RandomAccessFile(validFiles[index], "r")
+        openRaf = raf
+        openIndex = index
+        return raf
+    }
+
+    @Synchronized
+    override fun close() {
+        runCatching { openRaf?.close() }
+        openRaf = null
+        openIndex = -1
+    }
+}
+
+private class ChunkedMediaDataSource(
+    private val reader: ConcatenatedFileReader
+) : MediaDataSource() {
+    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int =
+        reader.readAt(position, buffer, offset, size)
+
+    override fun getSize(): Long = reader.totalSize
+
+    override fun close() = reader.close()
+}
 
 /**
  * Losslessly remuxes downloaded MPEG-TS (.ts) videos into standard seek-indexed MP4 (.mp4)
  * containers using Android's built-in MediaExtractor + MediaMuxer (no re-encoding, zero FFmpeg bloat).
  *
- * Fixes the classic Android HLS playback bug where forwarding +5s / +10s jumps back to 0:00
- * due to missing MP4 moov/stss seek tables or non-monotonic PTS timestamps across HLS chunks.
+ * Key properties:
+ * - Preserves video B-frame PTS ordering (no slow-motion stuttering or A/V drift!)
+ * - Preserves initial A/V offset and handles HLS `#EXT-X-DISCONTINUITY` via shared epochs
+ * - Supports reading directly from HLS `.chunk` files via [MediaDataSource] and writing directly
+ *   to a `MediaStore` [FileDescriptor] to eliminate redundant multi-gigabyte disk copies.
  */
 object TsToMp4Remuxer {
 
-    private const val MIN_BUFFER_SIZE = 512 * 1024 // 512 KB
+    private const val MIN_BUFFER_SIZE = 1024 * 1024 // 1 MB
+    private const val MAX_BUFFER_SIZE = 4 * 1024 * 1024 // 4 MB
+    private const val MAX_INITIAL_PEEK_SAMPLES = 64
+    private const val PROGRESS_INTERVAL_MS = 200L
 
-    fun remux(inputFile: File, outputMp4: File): Boolean {
+    private data class PendingSample(
+        val srcTrack: Int,
+        val rawPtsUs: Long,
+        val flags: Int,
+        val data: ByteArray
+    )
+
+    fun remux(
+        inputFile: File,
+        outputMp4: File,
+        estimatedDurationUs: Long = 0L,
+        onProgress: ((Int) -> Unit)? = null
+    ): Boolean {
         if (!inputFile.exists() || inputFile.length() == 0L) return false
+        if (outputMp4.exists()) outputMp4.delete()
+        return remuxInternal(
+            configureExtractor = { it.setDataSource(inputFile.absolutePath) },
+            createMuxer = { MediaMuxer(outputMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4) },
+            estimatedDurationUs = estimatedDurationUs,
+            onProgress = onProgress,
+            onFailure = { runCatching { outputMp4.delete() } },
+            validateOutput = { outputMp4.exists() && outputMp4.length() > 1024L }
+        )
+    }
 
+    fun remuxChunks(
+        chunkFiles: List<File>,
+        outputMp4: File,
+        estimatedDurationUs: Long = 0L,
+        onProgress: ((Int) -> Unit)? = null
+    ): Boolean {
+        val reader = ConcatenatedFileReader(chunkFiles)
+        if (reader.totalSize == 0L) {
+            reader.close()
+            return false
+        }
+        if (outputMp4.exists()) outputMp4.delete()
+        val dataSource = ChunkedMediaDataSource(reader)
+        return try {
+            remuxInternal(
+                configureExtractor = { it.setDataSource(dataSource) },
+                createMuxer = { MediaMuxer(outputMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4) },
+                estimatedDurationUs = estimatedDurationUs,
+                onProgress = onProgress,
+                onFailure = { runCatching { outputMp4.delete() } },
+                validateOutput = { outputMp4.exists() && outputMp4.length() > 1024L }
+            )
+        } finally {
+            runCatching { dataSource.close() }
+        }
+    }
+
+    fun remuxChunksToFd(
+        chunkFiles: List<File>,
+        outputFd: FileDescriptor,
+        estimatedDurationUs: Long = 0L,
+        onProgress: ((Int) -> Unit)? = null
+    ): Boolean {
+        val reader = ConcatenatedFileReader(chunkFiles)
+        if (reader.totalSize == 0L) {
+            reader.close()
+            return false
+        }
+        val dataSource = ChunkedMediaDataSource(reader)
+        return try {
+            remuxInternal(
+                configureExtractor = { it.setDataSource(dataSource) },
+                createMuxer = { MediaMuxer(outputFd, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4) },
+                estimatedDurationUs = estimatedDurationUs,
+                onProgress = onProgress,
+                onFailure = {},
+                validateOutput = { true }
+            )
+        } finally {
+            runCatching { dataSource.close() }
+        }
+    }
+
+    private fun remuxInternal(
+        configureExtractor: (MediaExtractor) -> Unit,
+        createMuxer: () -> MediaMuxer,
+        estimatedDurationUs: Long,
+        onProgress: ((Int) -> Unit)?,
+        onFailure: () -> Unit,
+        validateOutput: () -> Boolean
+    ): Boolean {
         val extractor = MediaExtractor()
         var muxer: MediaMuxer? = null
         var muxerStarted = false
 
         return try {
-            extractor.setDataSource(inputFile.absolutePath)
+            configureExtractor(extractor)
             val trackCount = extractor.trackCount
             if (trackCount <= 0) return false
 
-            // Collect compatible video/audio tracks (H.264, HEVC, AAC, etc.).
             val selectedTracks = mutableListOf<Pair<Int, MediaFormat>>()
             var maxBufSize = MIN_BUFFER_SIZE
+            var detectedDurationUs = estimatedDurationUs
+
             for (i in 0 until trackCount) {
                 val format = extractor.getTrackFormat(i)
                 val mime = format.getString(MediaFormat.KEY_MIME).orEmpty()
@@ -41,37 +317,96 @@ object TsToMp4Remuxer {
                         val size = format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE)
                         if (size > maxBufSize) maxBufSize = size
                     }
+                    if (detectedDurationUs <= 0L && format.containsKey(MediaFormat.KEY_DURATION)) {
+                        val dur = runCatching { format.getLong(MediaFormat.KEY_DURATION) }.getOrDefault(0L)
+                        if (dur > detectedDurationUs) detectedDurationUs = dur
+                    }
                     selectedTracks.add(i to format)
                 }
             }
 
             if (selectedTracks.isEmpty()) return false
-            val hasVideo = selectedTracks.any { it.second.getString(MediaFormat.KEY_MIME).orEmpty().startsWith("video/") }
+            val hasVideo = selectedTracks.any {
+                it.second.getString(MediaFormat.KEY_MIME).orEmpty().startsWith("video/")
+            }
             if (!hasVideo) return false
 
-            if (outputMp4.exists()) outputMp4.delete()
-            muxer = MediaMuxer(outputMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val activeMuxer = createMuxer()
+            muxer = activeMuxer
 
-            val trackMap = mutableMapOf<Int, Int>() // extractorTrackIdx -> muxerTrackIdx
-            val firstPtsUs = mutableMapOf<Int, Long>()
-            val lastOutPtsUs = mutableMapOf<Int, Long>()
-            val trackOffsetUs = mutableMapOf<Int, Long>()
+            val trackMap = mutableMapOf<Int, Int>()
             val isVideoTrack = mutableMapOf<Int, Boolean>()
+            val normalizer = TimestampNormalizer()
 
             for ((srcIdx, format) in selectedTracks) {
                 val mime = format.getString(MediaFormat.KEY_MIME).orEmpty()
-                val dstIdx = muxer.addTrack(format)
+                val isVideo = mime.startsWith("video/")
+                if (isVideo && format.containsKey(MediaFormat.KEY_ROTATION)) {
+                    runCatching { activeMuxer.setOrientationHint(format.getInteger(MediaFormat.KEY_ROTATION)) }
+                }
+                val dstIdx = activeMuxer.addTrack(format)
                 trackMap[srcIdx] = dstIdx
-                isVideoTrack[srcIdx] = mime.startsWith("video/")
+                isVideoTrack[srcIdx] = isVideo
+                normalizer.registerTrack(srcIdx, isVideo)
                 extractor.selectTrack(srcIdx)
             }
 
-            muxer.start()
+            activeMuxer.start()
             muxerStarted = true
 
-            val buffer = ByteBuffer.allocate(maxBufSize.coerceAtMost(4 * 1024 * 1024))
+            val buffer = ByteBuffer.allocate(maxBufSize.coerceAtMost(MAX_BUFFER_SIZE))
             val info = MediaCodec.BufferInfo()
             var writtenSamples = 0L
+            var seenFirstVideoKeyframe = false
+
+            // Buffer the opening handful of samples until every selected track has appeared once,
+            // so shared basePtsUs preserves any legitimate initial A/V offset without seeking.
+            val pending = mutableListOf<PendingSample>()
+            val seenTracks = mutableSetOf<Int>()
+            while (seenTracks.size < selectedTracks.size && pending.size < MAX_INITIAL_PEEK_SAMPLES) {
+                buffer.clear()
+                val sampleSize = extractor.readSampleData(buffer, 0)
+                if (sampleSize < 0) break
+                val srcTrack = extractor.sampleTrackIndex
+                if (srcTrack !in trackMap) {
+                    extractor.advance()
+                    continue
+                }
+                val isVideo = isVideoTrack[srcTrack] == true
+                val flags = extractor.sampleFlags
+                if (isVideo && !seenFirstVideoKeyframe) {
+                    if ((flags and MediaExtractor.SAMPLE_FLAG_SYNC) == 0) {
+                        extractor.advance()
+                        continue
+                    }
+                    seenFirstVideoKeyframe = true
+                }
+                val rawPts = extractor.sampleTime.coerceAtLeast(0L)
+                val copy = ByteArray(sampleSize)
+                buffer.position(0)
+                buffer.get(copy, 0, sampleSize)
+                pending.add(PendingSample(srcTrack, rawPts, flags, copy))
+                seenTracks.add(srcTrack)
+                extractor.advance()
+            }
+
+            if (pending.isNotEmpty()) {
+                val minFirstPts = pending.minOf { it.rawPtsUs }
+                normalizer.initializeBasePts(minFirstPts)
+                for (sample in pending) {
+                    val dstTrack = trackMap[sample.srcTrack] ?: continue
+                    val isVideo = isVideoTrack[sample.srcTrack] == true
+                    val ptsUs = normalizer.mapTimestampUs(sample.srcTrack, sample.rawPtsUs, isVideo)
+                    val codecFlags = mapFlags(sample.flags)
+                    info.set(0, sample.data.size, ptsUs, codecFlags)
+                    activeMuxer.writeSampleData(dstTrack, ByteBuffer.wrap(sample.data), info)
+                    writtenSamples++
+                }
+                pending.clear()
+            }
+
+            var lastProgressEmitMs = System.currentTimeMillis()
+            var lastReportedPct = -1
 
             while (true) {
                 buffer.clear()
@@ -85,52 +420,55 @@ object TsToMp4Remuxer {
                     continue
                 }
 
-                val rawPts = extractor.sampleTime.coerceAtLeast(0L)
-
-                // Normalize timestamps per track to start near 0 and stay strictly monotonic
-                // even across HLS #EXT-X-DISCONTINUITY timestamp resets.
-                val basePts = firstPtsUs.getOrPut(srcTrack) { rawPts }
-                var offset = trackOffsetUs.getOrDefault(srcTrack, 0L)
-                var candidatePts = (rawPts - basePts) + offset
-
-                val prevPts = lastOutPtsUs[srcTrack]
-                if (prevPts != null && candidatePts <= prevPts) {
-                    // Backward jump or discontinuity detected: shift forward smoothly.
-                    val stepUs = if (isVideoTrack[srcTrack] == true) 33_333L else 21_333L
-                    val adjustment = (prevPts + stepUs) - candidatePts
-                    offset += adjustment
-                    trackOffsetUs[srcTrack] = offset
-                    candidatePts = prevPts + stepUs
-                }
-                lastOutPtsUs[srcTrack] = candidatePts
-
+                val isVideo = isVideoTrack[srcTrack] == true
                 val flags = extractor.sampleFlags
-                var codecFlags = 0
-                if ((flags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
-                    codecFlags = codecFlags or MediaCodec.BUFFER_FLAG_KEY_FRAME
-                }
-                if ((flags and MediaExtractor.SAMPLE_FLAG_PARTIAL_FRAME) != 0) {
-                    codecFlags = codecFlags or MediaCodec.BUFFER_FLAG_PARTIAL_FRAME
+                if (isVideo && !seenFirstVideoKeyframe) {
+                    if ((flags and MediaExtractor.SAMPLE_FLAG_SYNC) == 0) {
+                        extractor.advance()
+                        continue
+                    }
+                    seenFirstVideoKeyframe = true
                 }
 
-                info.set(0, sampleSize, candidatePts, codecFlags)
-                muxer.writeSampleData(dstTrack, buffer, info)
+                val rawPts = extractor.sampleTime.coerceAtLeast(0L)
+                val ptsUs = normalizer.mapTimestampUs(srcTrack, rawPts, isVideo)
+                val codecFlags = mapFlags(flags)
+
+                info.set(0, sampleSize, ptsUs, codecFlags)
+                activeMuxer.writeSampleData(dstTrack, buffer, info)
                 writtenSamples++
+
+                if (onProgress != null && detectedDurationUs > 0L && (writtenSamples and 127L) == 0L) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastProgressEmitMs >= PROGRESS_INTERVAL_MS) {
+                        lastProgressEmitMs = now
+                        val pct = ((ptsUs * 100L) / detectedDurationUs).toInt().coerceIn(0, 99)
+                        if (pct != lastReportedPct) {
+                            lastReportedPct = pct
+                            onProgress(pct)
+                        }
+                    }
+                }
+
                 extractor.advance()
             }
 
             if (writtenSamples == 0L) {
+                onFailure()
                 return false
             }
 
-            muxer.stop()
+            onProgress?.invoke(99)
+            activeMuxer.stop()
             muxerStarted = false
-            muxer.release()
+            activeMuxer.release()
             muxer = null
 
-            outputMp4.exists() && outputMp4.length() > 1024L
+            val ok = validateOutput()
+            if (!ok) onFailure()
+            ok
         } catch (_: Throwable) {
-            runCatching { outputMp4.delete() }
+            onFailure()
             false
         } finally {
             runCatching { extractor.release() }
@@ -140,4 +478,16 @@ object TsToMp4Remuxer {
             }
         }
     }
+
+    private fun mapFlags(extractorFlags: Int): Int {
+        var codecFlags = 0
+        if ((extractorFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+            codecFlags = codecFlags or MediaCodec.BUFFER_FLAG_KEY_FRAME
+        }
+        if ((extractorFlags and MediaExtractor.SAMPLE_FLAG_PARTIAL_FRAME) != 0) {
+            codecFlags = codecFlags or MediaCodec.BUFFER_FLAG_PARTIAL_FRAME
+        }
+        return codecFlags
+    }
 }
+

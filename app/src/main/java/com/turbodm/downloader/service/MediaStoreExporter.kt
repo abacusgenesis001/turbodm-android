@@ -23,41 +23,112 @@ object MediaStoreExporter {
         return dir
     }
 
+    data class PendingDownload(
+        val uri: Uri,
+        val displayName: String
+    )
+
+    fun createPendingDownload(context: Context, fileName: String, mimeType: String): PendingDownload? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        return runCatching {
+            val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/$SUBFOLDER/"
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType.ifBlank { "application/octet-stream" })
+                put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return@runCatching null
+            val actualName = resolver.query(
+                uri,
+                arrayOf(MediaStore.Downloads.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            } ?: fileName
+            PendingDownload(uri = uri, displayName = actualName)
+        }.getOrNull()
+    }
+
+    fun finalizePendingDownload(context: Context, uri: Uri): Long {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }
+                context.contentResolver.update(uri, values, null, null)
+            }
+        }
+        return getUriFileSize(context, uri)
+    }
+
+    fun abortPendingDownload(context: Context, uri: Uri) {
+        runCatching { context.contentResolver.delete(uri, null, null) }
+    }
+
+    fun getUriFileSize(context: Context, uri: Uri): Long {
+        return runCatching {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                pfd.statSize.takeIf { it >= 0L }
+            } ?: context.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.Downloads.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getLong(0) else -1L
+            } ?: -1L
+        }.getOrDefault(-1L)
+    }
+
     /**
      * Publishes a completed file into the user-visible public Downloads/TurboDM folder
      * via MediaStore on Android 10+ so videos and files appear in Files/Gallery apps.
      * Once the exported copy is verified complete, removes the duplicate internal staging
      * copy to avoid consuming double storage on the device.
      */
-    fun exportToPublicDownloads(context: Context, task: DownloadTask): String? {
+    fun exportToPublicDownloads(
+        context: Context,
+        task: DownloadTask,
+        onProgress: ((Int) -> Unit)? = null
+    ): String? {
         val source = File(task.saveDir, task.fileName)
-        if (!source.exists() || source.length() == 0L) return task.exportedUri
+        val totalBytes = source.length()
+        if (!source.exists() || totalBytes == 0L) return task.exportedUri
 
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/$SUBFOLDER/"
-                val resolver = context.contentResolver
-
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, task.fileName)
-                    put(MediaStore.Downloads.MIME_TYPE, task.mimeType.ifBlank { "application/octet-stream" })
-                    put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
-                    put(MediaStore.Downloads.IS_PENDING, 1)
-                }
-
-                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+                val pending = createPendingDownload(context, task.fileName, task.mimeType) ?: return null
+                val uri = pending.uri
                 var copiedBytes = 0L
-                resolver.openOutputStream(uri)?.use { out ->
+                val buf = ByteArray(512 * 1024)
+                var lastPct = -1
+                context.contentResolver.openOutputStream(uri)?.use { out ->
                     source.inputStream().use { input ->
-                        copiedBytes = input.copyTo(out, bufferSize = 64 * 1024)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            out.write(buf, 0, read)
+                            copiedBytes += read
+                            if (onProgress != null && totalBytes > 0L) {
+                                val pct = ((copiedBytes * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                                if (pct != lastPct) {
+                                    lastPct = pct
+                                    onProgress(pct)
+                                }
+                            }
+                        }
                     }
                 }
-                values.clear()
-                values.put(MediaStore.Downloads.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
+                finalizePendingDownload(context, uri)
+                onProgress?.invoke(100)
 
                 // Remove redundant internal staging copy once public copy is verified complete.
-                if (copiedBytes == source.length() && copiedBytes > 0L) {
+                if (copiedBytes == totalBytes && copiedBytes > 0L) {
                     runCatching { source.delete() }
                 }
                 uri.toString()
@@ -69,8 +140,28 @@ object MediaStoreExporter {
                 if (!publicDir.exists()) publicDir.mkdirs()
                 val dest = File(publicDir, task.fileName)
                 if (dest.absolutePath != source.absolutePath) {
-                    source.copyTo(dest, overwrite = true)
-                    if (dest.exists() && dest.length() == source.length()) {
+                    val buf = ByteArray(512 * 1024)
+                    var copiedBytes = 0L
+                    var lastPct = -1
+                    source.inputStream().use { input ->
+                        dest.outputStream().use { out ->
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                out.write(buf, 0, read)
+                                copiedBytes += read
+                                if (onProgress != null && totalBytes > 0L) {
+                                    val pct = ((copiedBytes * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                                    if (pct != lastPct) {
+                                        lastPct = pct
+                                        onProgress(pct)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    onProgress?.invoke(100)
+                    if (dest.exists() && dest.length() == totalBytes) {
                         runCatching { source.delete() }
                     }
                 }

@@ -39,7 +39,56 @@ class TurboDownloadManager(
     private val segmentedEngine = SegmentedDownloadEngine(client, probe)
     private val hlsEngine = HlsDownloadEngine(
         client = client,
-        remuxer = { input, outputMp4 -> TsToMp4Remuxer.remux(input, outputMp4) }
+        chunkRemuxer = { chunkFiles, dir, desiredMp4Name, estimatedDurationUs, onProgress ->
+            // Fast path on Android 10+: remux directly from chunks into public Downloads/TurboDM
+            // (eliminates both intermediate .ts concatenation AND the post-download copy pass!).
+            val pending = MediaStoreExporter.createPendingDownload(context, desiredMp4Name, "video/mp4")
+            if (pending != null) {
+                val pfdOk = runCatching {
+                    context.contentResolver.openFileDescriptor(pending.uri, "rw")?.use { pfd ->
+                        TsToMp4Remuxer.remuxChunksToFd(
+                            chunkFiles = chunkFiles,
+                            outputFd = pfd.fileDescriptor,
+                            estimatedDurationUs = estimatedDurationUs,
+                            onProgress = onProgress
+                        )
+                    } ?: false
+                }.getOrDefault(false)
+                if (pfdOk) {
+                    val size = MediaStoreExporter.finalizePendingDownload(context, pending.uri)
+                    if (size > 1024L) {
+                        return@HlsDownloadEngine HlsRemuxResult(
+                            fileName = pending.displayName,
+                            fileSize = size,
+                            mimeType = "video/mp4",
+                            exportedUri = pending.uri.toString()
+                        )
+                    }
+                }
+                MediaStoreExporter.abortPendingDownload(context, pending.uri)
+            }
+
+            // Fallback: remux directly from chunks into local MP4 (still skips intermediate .ts!).
+            val localName = SegmentedDownloadEngine.uniqueFileName(dir, desiredMp4Name)
+            val localMp4 = File(dir, localName)
+            val localOk = TsToMp4Remuxer.remuxChunks(
+                chunkFiles = chunkFiles,
+                outputMp4 = localMp4,
+                estimatedDurationUs = estimatedDurationUs,
+                onProgress = onProgress
+            )
+            if (localOk && localMp4.exists() && localMp4.length() > 1024L) {
+                HlsRemuxResult(
+                    fileName = localName,
+                    fileSize = localMp4.length(),
+                    mimeType = "video/mp4",
+                    exportedUri = null
+                )
+            } else {
+                runCatching { localMp4.delete() }
+                null
+            }
+        }
     )
     private val globalSpeedLimiter = SpeedLimiter(settingsRepository.settings.value.globalSpeedLimitKbps)
 
@@ -523,24 +572,50 @@ class TurboDownloadManager(
 
     private suspend fun runTask(task: DownloadTask) {
         try {
-            val result = if (task.isHls) {
-                hlsEngine.download(task, globalSpeedLimiter) { updated ->
-                    applyProgress(updated)
-                }
-            } else {
-                segmentedEngine.download(task, globalSpeedLimiter) { updated ->
+            val onEngineProgress: (DownloadTask) -> Unit = { updated ->
+                if (updated.status == DownloadStatus.COMPLETED && updated.exportedUri == null) {
+                    applyProgress(updated.copy(status = DownloadStatus.MERGING, mergeProgress = 0))
+                } else {
                     applyProgress(updated)
                 }
             }
+            val result = if (task.isHls) {
+                hlsEngine.download(task, globalSpeedLimiter, onEngineProgress)
+            } else {
+                segmentedEngine.download(task, globalSpeedLimiter, onEngineProgress)
+            }
 
             if (result.status == DownloadStatus.COMPLETED) {
-                val exportedUri = runCatching {
-                    MediaStoreExporter.exportToPublicDownloads(context, result)
-                }.getOrNull()
-                val finalTask = if (exportedUri != null) {
-                    result.copy(exportedUri = exportedUri)
-                } else {
+                val finalTask = if (result.exportedUri != null) {
                     result
+                } else {
+                    var lastPct = -1
+                    applyProgress(
+                        result.copy(
+                            status = DownloadStatus.MERGING,
+                            speedBytesPerSec = 0L,
+                            mergeProgress = 0
+                        )
+                    )
+                    val exportedUri = runCatching {
+                        MediaStoreExporter.exportToPublicDownloads(context, result) { pct ->
+                            if (pct != lastPct) {
+                                lastPct = pct
+                                applyProgress(
+                                    result.copy(
+                                        status = DownloadStatus.MERGING,
+                                        speedBytesPerSec = 0L,
+                                        mergeProgress = pct
+                                    )
+                                )
+                            }
+                        }
+                    }.getOrNull()
+                    if (exportedUri != null) {
+                        result.copy(exportedUri = exportedUri, mergeProgress = 100)
+                    } else {
+                        result.copy(mergeProgress = 100)
+                    }
                 }
                 applyProgress(finalTask, forcePersist = true)
                 DownloadForegroundService.notifyCompleted(context, finalTask)

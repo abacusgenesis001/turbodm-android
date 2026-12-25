@@ -101,7 +101,8 @@ data class DownloadTask(
     val errorMessage: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val completedAt: Long? = null,
-    val exportedUri: String? = null
+    val exportedUri: String? = null,
+    val mergeProgress: Int = -1
 ) {
     val progress: Float
         get() = when {
