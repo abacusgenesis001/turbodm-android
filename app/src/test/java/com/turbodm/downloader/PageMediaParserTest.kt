@@ -58,5 +58,10 @@ class PageMediaParserTest {
 
         // Videos/HLS should be sorted before audio/docs/archives.
         assertTrue(result.items.first().mediaType in setOf(MediaType.VIDEO, MediaType.HLS_MASTER))
+
+        // Extracted items must carry both Referer and Origin for CORS/hotlink-protected CDNs.
+        val firstHeaders = result.items.first().headers
+        assertEquals("https://site.example.org/watch/film", firstHeaders["Referer"])
+        assertEquals("https://site.example.org", firstHeaders["Origin"])
     }
 }

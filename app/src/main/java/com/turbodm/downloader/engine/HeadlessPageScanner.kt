@@ -50,13 +50,15 @@ object HeadlessPageScanner {
             title: String?,
             forcedName: String?,
             pageUrl: String?,
-            allowDisguised: Boolean
+            allowDisguised: Boolean,
+            origin: String? = null
         ) {
+            val ref = pageUrl ?: url
             val candidate = MediaSniffer.inspect(
                 url = reqUrl,
                 mimeType = mime,
                 pageTitle = title,
-                sourcePageUrl = pageUrl ?: url,
+                sourcePageUrl = ref,
                 suggestedFileName = forcedName?.takeIf { it.isNotBlank() },
                 forceDownload = !forcedName.isNullOrBlank(),
                 allowDisguised = allowDisguised,
@@ -65,8 +67,10 @@ object HeadlessPageScanner {
             ) ?: return
             val headers = mutableMapOf(
                 "User-Agent" to if (settings.desktopMode) AppSettings.DESKTOP_USER_AGENT else settings.defaultUserAgent,
-                "Referer" to (pageUrl ?: url)
+                "Referer" to ref
             )
+            val resolvedOrigin = MediaSniffer.extractOrigin(origin) ?: MediaSniffer.extractOrigin(ref)
+            if (!resolvedOrigin.isNullOrBlank()) headers["Origin"] = resolvedOrigin
             val cookie = runCatching { CookieManager.getInstance().getCookie(reqUrl) }.getOrNull()
             if (!cookie.isNullOrBlank()) headers["Cookie"] = cookie
             found.putIfAbsent(candidate.url, candidate.copy(headers = headers))
@@ -149,7 +153,16 @@ object HeadlessPageScanner {
                             secDest == "audio" || accept.contains("audio/") -> "audio/mpeg"
                             else -> null
                         }
-                        recordCandidate(reqUrl, hintMime, view?.title, null, ref, secDest == "video" || secDest == "audio")
+                        val originHeader = headers["Origin"] ?: headers["origin"]
+                        recordCandidate(
+                            reqUrl = reqUrl,
+                            mime = hintMime,
+                            title = view?.title,
+                            forcedName = null,
+                            pageUrl = ref,
+                            allowDisguised = secDest == "video" || secDest == "audio",
+                            origin = originHeader
+                        )
                         return null
                     }
                 }

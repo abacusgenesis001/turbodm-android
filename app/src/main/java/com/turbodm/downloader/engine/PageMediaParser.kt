@@ -54,8 +54,11 @@ class PageMediaParser(
         val combined = LinkedHashMap<String, DetectedMedia>()
         primary.items.forEach { combined[it.url] = it }
 
-        // Follow up to 3 non-ad iframe embeds 1 level deep (with Referer = parent pageUrl).
-        val iframeHeaders = headers.toMutableMap().apply { put("Referer", pageUrl) }
+        // Follow up to 3 non-ad iframe embeds 1 level deep (with Referer & Origin = parent pageUrl).
+        val iframeHeaders = headers.toMutableMap().apply {
+            put("Referer", pageUrl)
+            MediaSniffer.extractOrigin(pageUrl)?.let { put("Origin", it) }
+        }
         var hasExternalThirdPartyIframe = false
         for (iframeUrl in primary.iframeUrls.take(3)) {
             if (iframeUrl.contains("youtube.com", ignoreCase = true) ||
@@ -241,6 +244,9 @@ class PageMediaParser(
             val baseHeaders = headers.toMutableMap().apply {
                 if (keys.none { it.equals("Referer", ignoreCase = true) }) {
                     put("Referer", pageUrl)
+                }
+                if (keys.none { it.equals("Origin", ignoreCase = true) }) {
+                    MediaSniffer.extractOrigin(pageUrl)?.let { put("Origin", it) }
                 }
             }
 

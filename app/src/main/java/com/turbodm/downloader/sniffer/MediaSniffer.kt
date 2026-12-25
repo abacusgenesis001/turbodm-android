@@ -3,12 +3,13 @@ package com.turbodm.downloader.sniffer
 import com.turbodm.downloader.data.DetectedMedia
 import com.turbodm.downloader.data.FormatUtils
 import com.turbodm.downloader.data.MediaType
+import java.net.URI
 import java.util.Locale
 
 /**
  * Universal IDM-style web resource sniffer detecting:
  * - Videos & streams (MP4, WebM, MKV, MOV, AVI, FLV, 3GP, M4V, HLS .m3u8, DASH .mpd)
- * - Disguised / extensionless HLS playlists (`#EXTM3U` body peek or `application/vnd.apple.mpegurl`)
+ * - Disguised / extensionless HLS playlists (`#EXTM3U` bounded streaming peek or `application/vnd.apple.mpegurl`)
  * - Extensionless playback streams detected via `Sec-Fetch-Dest: video`/`audio` or `Range: bytes=`
  * - Audio files (MP3, M4A, AAC, FLAC, WAV, OGG, OPUS, WMA)
  * - Executables & installers (APK, XAPK, APKS, EXE, MSI, DMG, PKG, DEB, RPM, AppImage)
@@ -16,6 +17,26 @@ import java.util.Locale
  * - Archives & disk images (ZIP, RAR, 7Z, TAR, GZ, BZ2, XZ, TGZ, ISO, IMG)
  */
 object MediaSniffer {
+
+    /**
+     * Extracts the HTTP(S) origin (`scheme://host[:port]`) for forwarding `Origin` alongside
+     * `Referer`, omitting default ports (`80` for HTTP, `443` for HTTPS). Returns `null` for
+     * non-HTTP(S), blank, or malformed URLs.
+     */
+    fun extractOrigin(url: String?): String? {
+        val raw = url?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        return runCatching {
+            val uri = URI(raw)
+            val scheme = uri.scheme?.lowercase(Locale.US) ?: return@runCatching null
+            if (scheme != "http" && scheme != "https") return@runCatching null
+            val host = uri.host?.takeIf { it.isNotBlank() } ?: return@runCatching null
+            val formattedHost = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+            val port = uri.port
+            val includePort = port != -1 && !((scheme == "http" && port == 80) || (scheme == "https" && port == 443))
+            if (includePort) "$scheme://$formattedHost:$port" else "$scheme://$formattedHost"
+        }.getOrNull()
+    }
 
     private val VIDEO_EXTS = setOf("mp4", "webm", "mkv", "mov", "avi", "flv", "wmv", "3gp", "m4v")
     private val AUDIO_EXTS = setOf("mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "wma")
@@ -227,9 +248,9 @@ object MediaSniffer {
      * IDM-style document-start sniffer injected into EVERY frame including cross-origin `<iframe>`
      * players via `WebViewCompat.addDocumentStartJavaScript(..., setOf("*"))`:
      * - Hooks HTML5 `<video>`, `<audio>`, `<source>`, `<a href>` / `<a download>`
-     * - Hooks `fetch()` responses (Content-Type, Content-Disposition, AND `#EXTM3U` body peek!)
-     * - Hooks `XMLHttpRequest` responses (`readystatechange` headers + `#EXTM3U` text peek!)
-     * - Forwards the iframe's actual `window.location.href` as `Referer` for CDN requests!
+     * - Hooks `fetch()` responses with a bounded streaming `#EXTM3U` peek (reads <=64 bytes and cancels)
+     * - Hooks `XMLHttpRequest` `load` responses (headers + safe `#EXTM3U` prefix check)
+     * - Forwards the iframe's actual `window.location.href` so Kotlin sets `Referer` and `Origin`
      */
     const val INJECTED_SNIFFER_JS = """
         (function() {
@@ -240,8 +261,88 @@ object MediaSniffer {
             window.__turboDmSnifferInstalled = true;
 
             var downloadExtRe = /\.(mp4|webm|mkv|mov|avi|flv|wmv|m4v|3gp|mp3|m4a|aac|flac|ogg|opus|wav|wma|m3u8|mpd|apk|xapk|apks|aab|exe|msi|dmg|pkg|deb|rpm|appimage|pdf|docx?|xlsx?|pptx?|odt|ods|odp|epub|mobi|rtf|csv|zip|rar|7z|tar|gz|bz2|xz|tgz|iso|img)(\?|#|$)/i;
-            var skipPeekRe = /\.(png|jpe?g|gif|webp|svg|ico|woff2?|ttf|otf|css|js|mjs)(\?|#|$)/i;
+            var skipPeekRe = /\.(png|jpe?g|gif|webp|svg|ico|woff2?|ttf|otf|css|js|mjs|ts|m4s|key)(\?|#|$)/i;
+            var skipPeekMimeRe = /(html|json|javascript|ecmascript|css|svg|xml|font|woff|wasm)/i;
             var seen = {};
+
+            function startsWithExtM3u(text) {
+                if (!text) return false;
+                var clean = text.replace(/^\uFEFF/, '').replace(/^\s+/, '');
+                return clean.indexOf('#EXTM3U') === 0;
+            }
+
+            function shouldPeekResponse(finalUrl, ct, cl) {
+                if (!finalUrl) return false;
+                if (downloadExtRe.test(finalUrl)) return false;
+                if (cl === 0 || (cl > 0 && cl < 7)) return false;
+                if (skipPeekMimeRe.test(ct)) return false;
+                var isPlaylistHint = /(m3u8|playlist|manifest|master|index)/i.test(finalUrl) || /text\/plain/i.test(ct);
+                if (!isPlaylistHint && (skipPeekRe.test(finalUrl) || /^image\//i.test(ct))) return false;
+                return true;
+            }
+
+            function peekFetchForHls(resp, finalUrl, ct, cl) {
+                if (!resp || !resp.ok || resp.bodyUsed || resp.type === 'opaque') return;
+                if (!resp.clone || !resp.body || !resp.body.getReader) return;
+                if (!shouldPeekResponse(finalUrl, ct, cl)) return;
+                var reader = null;
+                var timer = null;
+                var cancelled = false;
+                function stop() {
+                    if (timer) { clearTimeout(timer); timer = null; }
+                    if (!cancelled && reader) {
+                        cancelled = true;
+                        try { reader.cancel().catch(function() {}); } catch (e) {}
+                    }
+                }
+                try {
+                    var clone = resp.clone();
+                    if (!clone.body || !clone.body.getReader) return;
+                    reader = clone.body.getReader();
+                    timer = setTimeout(stop, 1500);
+                    var buf = new Uint8Array(64);
+                    var offset = 0;
+                    var reads = 0;
+                    function decodeSample() {
+                        try {
+                            if (window.TextDecoder) {
+                                return new TextDecoder('utf-8').decode(buf.subarray(0, offset));
+                            }
+                        } catch (e) {}
+                        var out = '';
+                        for (var i = 0; i < offset; i++) out += String.fromCharCode(buf[i]);
+                        return out;
+                    }
+                    function pump() {
+                        return reader.read().then(function(res) {
+                            if (cancelled) return;
+                            if (res && res.value && res.value.length) {
+                                var take = Math.min(res.value.length, buf.length - offset);
+                                for (var i = 0; i < take; i++) buf[offset + i] = res.value[i];
+                                offset += take;
+                            }
+                            reads++;
+                            var sample = decodeSample();
+                            var stripped = sample.replace(/^\uFEFF/, '').replace(/^\s+/, '');
+                            if (stripped.indexOf('#EXTM3U') === 0) {
+                                report(finalUrl, 'application/vnd.apple.mpegurl', bestTitle(null), '', true);
+                                stop();
+                                return;
+                            }
+                            if ((res && res.done) || offset >= buf.length || stripped.length >= 7 || reads >= 3) {
+                                stop();
+                                return;
+                            }
+                            return pump();
+                        }).catch(function() {
+                            stop();
+                        });
+                    }
+                    pump();
+                } catch (e) {
+                    stop();
+                }
+            }
 
             function bestTitle(el) {
                 try {
@@ -334,7 +435,7 @@ object MediaSniffer {
                 }
             }
 
-            // 3. Lightweight fetch() hook — NEVER clones unknown-size/streaming/binary responses!
+            // 3. Lightweight fetch() hook — peeks at most 64 bytes via streaming reader and cancels immediately.
             var origFetch = window.fetch;
             if (origFetch) {
                 window.fetch = function(resource, init) {
@@ -352,17 +453,11 @@ object MediaSniffer {
                             var cd = (resp.headers && resp.headers.get('content-disposition')) || '';
                             if (isMediaMime(ct, cd)) {
                                 report(finalUrl, ct, bestTitle(null), '', true);
-                            } else if (finalUrl && !skipPeekRe.test(finalUrl) && resp.clone) {
-                                // Only peek explicitly small text/playlist responses so streaming bodies never stall.
-                                var cl = parseInt((resp.headers && resp.headers.get('content-length')) || '-1', 10);
-                                var isPlaylistHint = /(m3u8|playlist|manifest|master|index)/i.test(finalUrl) || /text\/plain/i.test(ct);
-                                if (isPlaylistHint && cl > 0 && cl < 524288) {
-                                    resp.clone().text().then(function(txt) {
-                                        if (txt && txt.slice(0, 32).trimStart().indexOf('#EXTM3U') === 0) {
-                                            report(finalUrl, 'application/vnd.apple.mpegurl', bestTitle(null), '', true);
-                                        }
-                                    }).catch(function() {});
-                                }
+                            } else {
+                                var rawCl = resp.headers && resp.headers.get('content-length');
+                                var cl = rawCl !== null ? parseInt(rawCl, 10) : -1;
+                                if (isNaN(cl)) cl = -1;
+                                peekFetchForHls(resp, finalUrl, ct, cl);
                             }
                         } catch (e) {}
                         return resp;
@@ -370,7 +465,7 @@ object MediaSniffer {
                 };
             }
 
-            // 4. Lightweight XMLHttpRequest hook — skips binary/large responses safely.
+            // 4. Lightweight XMLHttpRequest hook — checks chunked/unknown-length text playlists safely at load.
             var origOpen = XMLHttpRequest.prototype.open;
             var origSend = XMLHttpRequest.prototype.send;
             XMLHttpRequest.prototype.open = function(method, url) {
@@ -394,11 +489,12 @@ object MediaSniffer {
                             if (isMediaMime(ct, cd)) {
                                 report(finalUrl, ct, bestTitle(null), '', true);
                             } else if ((xhr.responseType === '' || xhr.responseType === 'text') && finalUrl) {
-                                var cl = parseInt(xhr.getResponseHeader('content-length') || '-1', 10);
-                                var isPlaylistHint = /(m3u8|playlist|manifest|master|index)/i.test(finalUrl) || /text\/plain/i.test(ct);
-                                if (isPlaylistHint && cl > 0 && cl < 524288) {
-                                    var sample = (xhr.responseText || '').slice(0, 32).trimStart();
-                                    if (sample.indexOf('#EXTM3U') === 0) {
+                                var rawCl = xhr.getResponseHeader('content-length');
+                                var cl = rawCl !== null ? parseInt(rawCl, 10) : -1;
+                                if (isNaN(cl)) cl = -1;
+                                if (shouldPeekResponse(finalUrl, ct, cl)) {
+                                    var text = xhr.responseText || '';
+                                    if (text.length >= 7 && text.length < 524288 && startsWithExtM3u(text.slice(0, 64))) {
                                         report(finalUrl, 'application/vnd.apple.mpegurl', bestTitle(null), '', true);
                                     }
                                 }

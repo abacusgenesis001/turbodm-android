@@ -134,4 +134,45 @@ class FormatAndSnifferTest {
             )
         )
     }
+
+    @Test
+    fun extractOrigin_handlesStandardCustomPortsAndInvalidInputs() {
+        assertEquals(
+            "https://player.example.org",
+            MediaSniffer.extractOrigin("https://player.example.org/embed/123?token=abc#start")
+        )
+        assertEquals(
+            "https://player.example.org",
+            MediaSniffer.extractOrigin("https://player.example.org:443/watch")
+        )
+        assertEquals(
+            "http://stream.local",
+            MediaSniffer.extractOrigin("http://stream.local:80/live/index")
+        )
+        assertEquals(
+            "https://cdn.example.org:8443",
+            MediaSniffer.extractOrigin("https://cdn.example.org:8443/hls/master")
+        )
+        assertEquals(
+            "http://127.0.0.1:8080",
+            MediaSniffer.extractOrigin("http://127.0.0.1:8080/video")
+        )
+        assertNull(MediaSniffer.extractOrigin(null))
+        assertNull(MediaSniffer.extractOrigin(""))
+        assertNull(MediaSniffer.extractOrigin("blob:https://example.org/abc"))
+        assertNull(MediaSniffer.extractOrigin("about:blank"))
+        assertNull(MediaSniffer.extractOrigin("not a url"))
+    }
+
+    @Test
+    fun injectedSnifferJs_usesBoundedStreamingPeekWithoutContentLengthGate() {
+        val js = MediaSniffer.INJECTED_SNIFFER_JS
+        assertTrue(js.contains("getReader"))
+        assertTrue(js.contains("reader.cancel()"))
+        assertTrue(js.contains("new Uint8Array(64)"))
+        assertTrue(js.contains("#EXTM3U"))
+        assertTrue(js.contains("setTimeout(stop, 1500)"))
+        assertTrue(!js.contains("cl > 0 && cl < 524288"))
+        assertTrue(!js.contains("resp.clone().text()"))
+    }
 }

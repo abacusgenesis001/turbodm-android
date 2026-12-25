@@ -232,12 +232,20 @@ fun BrowserScreen(
         }
     }
 
-    fun buildHeadersFor(targetUrl: String, referer: String?): Map<String, String> {
+    fun buildHeadersFor(
+        targetUrl: String,
+        referer: String?,
+        origin: String? = null
+    ): Map<String, String> {
         val map = mutableMapOf<String, String>()
         val ua = if (latestSettings.desktopMode) AppSettings.DESKTOP_USER_AGENT else latestSettings.defaultUserAgent
         map["User-Agent"] = ua
-        if (!referer.isNullOrBlank() && referer.startsWith("http")) {
+        if (!referer.isNullOrBlank() && referer.startsWith("http", ignoreCase = true)) {
             map["Referer"] = referer
+        }
+        val resolvedOrigin = MediaSniffer.extractOrigin(origin) ?: MediaSniffer.extractOrigin(referer)
+        if (!resolvedOrigin.isNullOrBlank()) {
+            map["Origin"] = resolvedOrigin
         }
         val cookies = runCatching { CookieManager.getInstance().getCookie(targetUrl) }.getOrNull()
         if (!cookies.isNullOrBlank()) {
@@ -253,7 +261,8 @@ fun BrowserScreen(
         title: String? = null,
         forcedFileName: String? = null,
         pageUrl: String? = null,
-        allowDisguised: Boolean = false
+        allowDisguised: Boolean = false,
+        origin: String? = null
     ) {
         if (!latestSettings.autoSniffer) return
         val tab = tabs.firstOrNull { it.id == tabId }
@@ -271,7 +280,7 @@ fun BrowserScreen(
             checkAdBlock = latestSettings.adBlockEnabled,
             allowlist = latestSettings.adBlockAllowlist
         ) ?: return
-        val headers = buildHeadersFor(url, ref)
+        val headers = buildHeadersFor(url, ref, origin)
         mainHandler.post { onMediaDetected(candidate.copy(headers = headers)) }
     }
 
@@ -622,13 +631,15 @@ fun BrowserScreen(
                         secDest == "audio" || accept.contains("audio/") -> "audio/mpeg"
                         else -> null
                     }
+                    val originHeader = reqHeaders["Origin"] ?: reqHeaders["origin"]
                     val allowDisguised = secDest == "video" || secDest == "audio"
                     reportIfDownloadable(
                         tabId = tabId,
                         url = reqUrl,
                         mime = hintMime,
                         pageUrl = effectivePageUrl,
-                        allowDisguised = allowDisguised
+                        allowDisguised = allowDisguised,
+                        origin = originHeader
                     )
                     return null
                 }
