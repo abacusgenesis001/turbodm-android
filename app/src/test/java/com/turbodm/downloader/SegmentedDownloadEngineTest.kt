@@ -247,6 +247,29 @@ class SegmentedDownloadEngineTest {
     }
 
     @Test
+    fun hlsEngine_fallbackNeverProducesDoubleMp4TsExtension() = runTest {
+        val engine = HlsDownloadEngine(
+            client = OkHttpClient(),
+            remuxer = null,
+            chunkRemuxer = { _, _, _, _, _ -> null }
+        )
+        val task = DownloadTask(
+            url = "http://127.0.0.1:$port/hls/master.m3u8",
+            fileName = "movie_1080p.mp4",
+            saveDir = tempDir.absolutePath,
+            maxConnections = 4,
+            isHls = true
+        )
+
+        val result = engine.download(task) {}
+        assertEquals(DownloadStatus.COMPLETED, result.status)
+        assertEquals("movie_1080p.ts", result.fileName)
+        assertEquals("video/mp2t", result.mimeType)
+        assertTrue(!result.fileName.endsWith(".mp4.ts"))
+        assertTrue(File(result.saveDir, result.fileName).exists())
+    }
+
+    @Test
     fun segmentedDownload_runsPartsSimultaneouslyInParallel() = runTest {
         val inFlight = AtomicInteger(0)
         val peakInFlight = AtomicInteger(0)

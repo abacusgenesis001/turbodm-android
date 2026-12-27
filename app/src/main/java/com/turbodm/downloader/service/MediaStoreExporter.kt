@@ -136,12 +136,20 @@ object MediaStoreExporter {
 
     fun createPendingDownload(context: Context, fileName: String, mimeType: String): PendingDownload? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val safeMime = mimeType.ifBlank { "application/octet-stream" }
+        val safeName = if (safeMime.equals("video/mp2t", ignoreCase = true) &&
+            fileName.endsWith(".mp4", ignoreCase = true)
+        ) {
+            fileName.dropLast(4) + ".ts"
+        } else {
+            fileName
+        }
         return runCatching {
             val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/$SUBFOLDER/"
             val resolver = context.contentResolver
             val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                put(MediaStore.Downloads.MIME_TYPE, mimeType.ifBlank { "application/octet-stream" })
+                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                put(MediaStore.Downloads.MIME_TYPE, safeMime)
                 put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
@@ -154,7 +162,7 @@ object MediaStoreExporter {
                 null
             )?.use { cursor ->
                 if (cursor.moveToFirst()) cursor.getString(0) else null
-            } ?: fileName
+            } ?: safeName
             PendingDownload(uri = uri, displayName = actualName)
         }.getOrNull()
     }

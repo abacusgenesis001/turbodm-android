@@ -175,4 +175,13 @@ class FormatAndSnifferTest {
         assertTrue(!js.contains("cl > 0 && cl < 524288"))
         assertTrue(!js.contains("resp.clone().text()"))
     }
+
+    @Test
+    fun stripVideoExtension_removesDoubleExtensionsCleanly() {
+        assertEquals("Movie_HD", FormatUtils.stripVideoExtension("Movie_HD.mp4.ts"))
+        assertEquals("Show_Ep1", FormatUtils.stripVideoExtension("Show_Ep1.m3u8.mp4"))
+        assertEquals("Clip", FormatUtils.stripVideoExtension("Clip.ts"))
+        assertEquals("Lecture", FormatUtils.stripVideoExtension("Lecture.mp4"))
+        assertEquals("plain_title", FormatUtils.stripVideoExtension("plain_title"))
+    }
 }

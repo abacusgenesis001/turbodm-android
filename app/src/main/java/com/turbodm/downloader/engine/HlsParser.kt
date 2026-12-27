@@ -24,7 +24,9 @@ data class HlsMediaSegment(
     val sequenceNumber: Long,
     val url: String,
     val durationSec: Double,
-    val key: HlsKey? = null
+    val key: HlsKey? = null,
+    val byteRangeStart: Long? = null,
+    val byteRangeEnd: Long? = null // inclusive
 )
 
 sealed class HlsPlaylist {
@@ -108,6 +110,8 @@ object HlsParser {
         var currentKey: HlsKey? = null
         var initMapUrl: String? = null
         var unsupportedEncryption = false
+        var pendingByteRange: Pair<Long, Long?>? = null // length to explicit startOffset
+        val lastByteRangeEndByUrl = mutableMapOf<String, Long>()
 
         for (line in lines) {
             when {
@@ -135,6 +139,14 @@ object HlsParser {
                         currentKey = HlsKey(method = method)
                     }
                 }
+                line.startsWith("#EXT-X-BYTERANGE:") -> {
+                    val raw = line.substringAfter(":").trim()
+                    val length = raw.substringBefore('@').toLongOrNull()
+                    val explicitOffset = if (raw.contains('@')) raw.substringAfter('@').toLongOrNull() else null
+                    if (length != null && length > 0L) {
+                        pendingByteRange = length to explicitOffset
+                    }
+                }
                 line.startsWith("#EXTINF:") -> {
                     val durStr = line.substringAfter(":").substringBefore(',').trim()
                     pendingDuration = durStr.toDoubleOrNull() ?: 0.0
@@ -142,17 +154,30 @@ object HlsParser {
                 }
                 !line.startsWith("#") && hasExtInf -> {
                     val segUrl = resolveUrl(baseUrl, line)
+                    var brStart: Long? = null
+                    var brEnd: Long? = null
+                    val br = pendingByteRange
+                    if (br != null) {
+                        val start = br.second ?: lastByteRangeEndByUrl[segUrl]?.plus(1L) ?: 0L
+                        val end = start + br.first - 1L
+                        brStart = start
+                        brEnd = end
+                        lastByteRangeEndByUrl[segUrl] = end
+                    }
                     segments.add(
                         HlsMediaSegment(
                             index = segments.size,
                             sequenceNumber = seqStart + seqOffset,
                             url = segUrl,
                             durationSec = pendingDuration,
-                            key = currentKey
+                            key = currentKey,
+                            byteRangeStart = brStart,
+                            byteRangeEnd = brEnd
                         )
                     )
                     seqOffset++
                     pendingDuration = 0.0
+                    pendingByteRange = null
                     hasExtInf = false
                 }
             }
@@ -182,7 +207,7 @@ object HlsParser {
 
     fun parseAttributes(raw: String): Map<String, String> {
         val result = mutableMapOf<String, String>()
-        val regex = Regex("([A-Z0-9-]+)=(\"([^\"]*)\"|[^,]*)")
+        val regex = Regex("([A-Za-z0-9-]+)=(\"([^\"]*)\"|[^,]*)")
         regex.findAll(raw).forEach { match ->
             val key = match.groupValues[1].uppercase()
             val quoted = match.groupValues[3]
@@ -220,5 +245,60 @@ object HlsParser {
         return ByteArray(16) { idx ->
             clean.substring(idx * 2, idx * 2 + 2).toInt(16).toByte()
         }
+    }
+}
+
+/**
+ * Pure Kotlin container/packet sanitizer for downloaded HLS segments:
+ * - Detects fragmented MP4 (`ftyp`/`styp`/`moof`/`moov`/`sidx`/`mdat`) so we never alter fMP4 data.
+ * - Rejects non-media HTML/JSON/XML/`#EXTM3U` error responses returned with HTTP 200.
+ * - Strips fake leading image/padding headers prepended before MPEG-TS `0x47` sync packets
+ *   (verifying repeating 188-byte sync spacing so valid bytes are never clipped).
+ */
+object HlsSegmentSanitizer {
+    private const val TS_PACKET_SIZE = 188
+    private const val TS_SYNC_BYTE: Byte = 0x47
+    private val MP4_BOX_TYPES = setOf("ftyp", "styp", "moof", "moov", "sidx", "mdat", "free")
+
+    fun isMp4BoxStart(data: ByteArray): Boolean {
+        if (data.size < 8) return false
+        val boxType = String(data, 4, 4, Charsets.US_ASCII)
+        return boxType in MP4_BOX_TYPES
+    }
+
+    fun isNonMediaErrorBody(data: ByteArray): Boolean {
+        if (data.isEmpty()) return true
+        if (data[0] == TS_SYNC_BYTE || isMp4BoxStart(data)) return false
+        if (data.size > 64 * 1024) return false
+        val sampleLen = minOf(data.size, 256)
+        val head = String(data, 0, sampleLen, Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n').lowercase()
+        return head.startsWith("<!doctype html") ||
+            head.startsWith("<html") ||
+            head.startsWith("<?xml") ||
+            head.startsWith("#extm3u") ||
+            (head.startsWith("{") && head.contains("error"))
+    }
+
+    fun findTsSyncOffset(data: ByteArray, maxScanBytes: Int = 4096): Int {
+        if (data.isEmpty()) return -1
+        if (data.size == 1 && data[0] == TS_SYNC_BYTE) return 0
+        val limit = minOf(maxScanBytes, data.size - 1)
+        for (i in 0..limit) {
+            if (data[i] != TS_SYNC_BYTE) continue
+            val hasSecond = i + TS_PACKET_SIZE < data.size && data[i + TS_PACKET_SIZE] == TS_SYNC_BYTE
+            val hasThird = i + TS_PACKET_SIZE * 2 < data.size && data[i + TS_PACKET_SIZE * 2] == TS_SYNC_BYTE
+            when {
+                i + TS_PACKET_SIZE * 2 < data.size -> if (hasSecond && hasThird) return i
+                i + TS_PACKET_SIZE < data.size -> if (hasSecond) return i
+                i == 0 -> return 0
+            }
+        }
+        return -1
+    }
+
+    fun stripNonTsPrefix(data: ByteArray): ByteArray {
+        if (data.isEmpty() || data[0] == TS_SYNC_BYTE || isMp4BoxStart(data)) return data
+        val offset = findTsSyncOffset(data)
+        return if (offset > 0) data.copyOfRange(offset, data.size) else data
     }
 }

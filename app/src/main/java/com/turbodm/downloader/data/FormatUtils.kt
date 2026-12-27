@@ -132,6 +132,28 @@ object FormatUtils {
         return sanitizeFileName(candidate)
     }
 
+    /**
+     * Strips known trailing video/playlist extensions (including accidental double extensions
+     * like `.mp4.ts` or `.m3u8.mp4`) so remuxing and fallback naming never produce `.mp4.ts`.
+     */
+    fun stripVideoExtension(fileName: String): String {
+        var result = sanitizeFileName(fileName, "video")
+        val known = listOf(".m3u8", ".mpd", ".mp4", ".ts", ".m4s", ".mkv", ".webm", ".mov")
+        var stripped: Boolean
+        do {
+            stripped = false
+            val lower = result.lowercase(Locale.US)
+            for (ext in known) {
+                if (lower.endsWith(ext) && result.length > ext.length) {
+                    result = result.dropLast(ext.length)
+                    stripped = true
+                    break
+                }
+            }
+        } while (stripped)
+        return sanitizeFileName(result, "video")
+    }
+
     fun extensionForMime(mimeType: String?): String? {
         val clean = mimeType?.substringBefore(';')?.trim()?.lowercase(Locale.US) ?: return null
         return when (clean) {

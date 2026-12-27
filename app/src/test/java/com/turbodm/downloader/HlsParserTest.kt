@@ -84,4 +84,55 @@ class HlsParserTest {
         val dec2 = HlsParser.decryptAes128(enc2, key, ivHex = hexIv, sequenceNumber = 0L)
         assertArrayEquals(plain, dec2)
     }
+
+    @Test
+    fun parseMediaPlaylist_handlesExplicitAndSequentialByteRanges() {
+        val m3u8 = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:6
+            #EXTINF:6.0,
+            #EXT-X-BYTERANGE:1000@200
+            stream.ts
+            #EXTINF:6.0,
+            #EXT-X-BYTERANGE:500
+            stream.ts
+            #EXTINF:4.0,
+            #EXT-X-BYTERANGE:300@50
+            other.ts
+        """.trimIndent()
+
+        val media = HlsParser.parse(m3u8, "https://video.example/hls/list.m3u8") as HlsPlaylist.Media
+        assertEquals(3, media.segments.size)
+        assertEquals(200L, media.segments[0].byteRangeStart)
+        assertEquals(1199L, media.segments[0].byteRangeEnd)
+        assertEquals(1200L, media.segments[1].byteRangeStart)
+        assertEquals(1699L, media.segments[1].byteRangeEnd)
+        assertEquals(50L, media.segments[2].byteRangeStart)
+        assertEquals(349L, media.segments[2].byteRangeEnd)
+    }
+
+    @Test
+    fun segmentSanitizer_stripsFakePrefixPreservesMp4AndRejectsErrorHtml() {
+        // Fake PNG header prepended before 3 real 188-byte MPEG-TS packets starting with 0x47
+        val fakePng = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01, 0x02, 0x03)
+        val tsPayload = ByteArray(188 * 3) { idx ->
+            if (idx % 188 == 0) 0x47 else (idx % 251).toByte()
+        }
+        val disguised = fakePng + tsPayload
+        assertFalse(com.turbodm.downloader.engine.HlsSegmentSanitizer.isMp4BoxStart(disguised))
+        val stripped = com.turbodm.downloader.engine.HlsSegmentSanitizer.stripNonTsPrefix(disguised)
+        assertArrayEquals(tsPayload, stripped)
+
+        // Valid fMP4 box must NOT be altered
+        val fmp4 = byteArrayOf(0x00, 0x00, 0x00, 0x18, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte()) + ByteArray(40)
+        assertTrue(com.turbodm.downloader.engine.HlsSegmentSanitizer.isMp4BoxStart(fmp4))
+        assertArrayEquals(fmp4, com.turbodm.downloader.engine.HlsSegmentSanitizer.stripNonTsPrefix(fmp4))
+
+        // Non-media error bodies rejected; real TS/MP4 accepted
+        assertTrue(com.turbodm.downloader.engine.HlsSegmentSanitizer.isNonMediaErrorBody("<!DOCTYPE html><html>403</html>".toByteArray()))
+        assertTrue(com.turbodm.downloader.engine.HlsSegmentSanitizer.isNonMediaErrorBody("#EXTM3U\n#EXT-X-VERSION:3".toByteArray()))
+        assertTrue(com.turbodm.downloader.engine.HlsSegmentSanitizer.isNonMediaErrorBody("{\"error\":\"expired\"}".toByteArray()))
+        assertFalse(com.turbodm.downloader.engine.HlsSegmentSanitizer.isNonMediaErrorBody(tsPayload))
+        assertFalse(com.turbodm.downloader.engine.HlsSegmentSanitizer.isNonMediaErrorBody(fmp4))
+    }
 }

@@ -406,6 +406,7 @@ object TsToMp4Remuxer {
             val info = MediaCodec.BufferInfo()
             var writtenSamples = 0L
             var seenFirstVideoKeyframe = false
+            var skippedNonSyncVideoFrames = 0
 
             // Buffer the opening handful of samples until every selected track has appeared once,
             // so shared basePtsUs preserves any legitimate initial A/V offset without seeking.
@@ -423,7 +424,8 @@ object TsToMp4Remuxer {
                 val isVideo = isVideoTrack[srcTrack] == true
                 val flags = extractor.sampleFlags
                 if (isVideo && !seenFirstVideoKeyframe) {
-                    if ((flags and MediaExtractor.SAMPLE_FLAG_SYNC) == 0) {
+                    if ((flags and MediaExtractor.SAMPLE_FLAG_SYNC) == 0 && skippedNonSyncVideoFrames < 120) {
+                        skippedNonSyncVideoFrames++
                         extractor.advance()
                         continue
                     }
@@ -471,7 +473,8 @@ object TsToMp4Remuxer {
                 val isVideo = isVideoTrack[srcTrack] == true
                 val flags = extractor.sampleFlags
                 if (isVideo && !seenFirstVideoKeyframe) {
-                    if ((flags and MediaExtractor.SAMPLE_FLAG_SYNC) == 0) {
+                    if ((flags and MediaExtractor.SAMPLE_FLAG_SYNC) == 0 && skippedNonSyncVideoFrames < 120) {
+                        skippedNonSyncVideoFrames++
                         extractor.advance()
                         continue
                     }

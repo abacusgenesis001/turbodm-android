@@ -344,19 +344,30 @@ class HlsDownloadEngine(
                 if (!f.exists()) throw IOException("Missing HLS segment #${seg.index + 1}")
                 f
             }
-            val estimatedDurationUs = (media.segments.sumOf { it.durationSec } * 1_000_000.0).toLong()
-            val desiredMp4Base = task.fileName.substringBeforeLast('.')
-            val desiredMp4Name = FormatUtils.sanitizeFileName("$desiredMp4Base.mp4")
+            val firstChunkHead = runCatching {
+                val first = orderedChunks.first()
+                val buf = ByteArray(minOf(16L, first.length()).toInt())
+                if (buf.isNotEmpty()) {
+                    first.inputStream().use { it.read(buf) }
+                }
+                buf
+            }.getOrDefault(ByteArray(0))
+            val isDetectedMp4 = outputExt == "mp4" || HlsSegmentSanitizer.isMp4BoxStart(firstChunkHead)
+            val effectiveExt = if (isDetectedMp4) "mp4" else "ts"
 
-            var finalName = task.fileName
-            var finalMime = task.mimeType
+            val estimatedDurationUs = (media.segments.sumOf { it.durationSec } * 1_000_000.0).toLong()
+            val desiredBase = FormatUtils.stripVideoExtension(task.fileName)
+            val desiredMp4Name = FormatUtils.sanitizeFileName("$desiredBase.mp4")
+
+            var finalName = FormatUtils.sanitizeFileName("$desiredBase.$effectiveExt")
+            var finalMime = if (isDetectedMp4) "video/mp4" else "video/mp2t"
             var finalSize = 0L
             var finalExportedUri: String? = null
             var remuxedDirectly = false
 
             // Fast path: 1-pass direct chunk -> MP4 remux (skips intermediate .ts concatenation AND
             // writes directly into public Downloads/TurboDM via MediaStore fd on Android 10+).
-            if (chunkRemuxer != null && outputExt == "ts") {
+            if (chunkRemuxer != null && effectiveExt == "ts") {
                 task = task.copy(status = DownloadStatus.MERGING, mergeProgress = 0, mergeStage = "Remuxing MP4")
                 onProgress(task)
                 var lastPct = -1
@@ -391,13 +402,11 @@ class HlsDownloadEngine(
 
             if (!remuxedDirectly) {
                 // Concatenate chunks using a 256 KB buffer (used for fMP4 HLS or rare TS remux fallback).
+                // ALWAYS pair filename extension with the real container MIME so Android MediaStore
+                // never creates double extensions like `.mp4.ts`!
                 task = task.copy(status = DownloadStatus.MERGING, mergeProgress = 0, mergeStage = "Joining chunks")
                 onProgress(task)
-                val desiredRawName = if (outputExt == "ts" && remuxer != null) {
-                    FormatUtils.sanitizeFileName("$desiredMp4Base.ts")
-                } else {
-                    task.fileName
-                }
+                val desiredRawName = FormatUtils.sanitizeFileName("$desiredBase.$effectiveExt")
                 val outputName = SegmentedDownloadEngine.uniqueFileName(dir, desiredRawName)
                 val outputFile = File(dir, outputName)
                 val copyBuf = ByteArray(256 * 1024)
@@ -436,10 +445,10 @@ class HlsDownloadEngine(
 
                 var finalFile = outputFile
                 finalName = outputName
-                finalMime = if (outputExt == "mp4") "video/mp4" else "video/mp2t"
+                finalMime = if (effectiveExt == "mp4") "video/mp4" else "video/mp2t"
 
                 // Legacy file-based remux fallback (used when only `remuxer` lambda is supplied).
-                if (remuxer != null && outputExt == "ts") {
+                if (remuxer != null && effectiveExt == "ts") {
                     val mp4CandidateName = SegmentedDownloadEngine.uniqueFileName(dir, desiredMp4Name)
                     val mp4File = File(dir, mp4CandidateName)
                     val ok = runCatching { remuxer.invoke(outputFile, mp4File) }.getOrDefault(false)
@@ -510,17 +519,27 @@ class HlsDownloadEngine(
         keyCache: ConcurrentHashMap<String, ByteArray>
     ): ByteArray {
         var lastError: Throwable? = null
+        val rangeHeader = if (segment.byteRangeStart != null && segment.byteRangeEnd != null) {
+            "bytes=${segment.byteRangeStart}-${segment.byteRangeEnd}"
+        } else {
+            null
+        }
         for (attempt in 1..4) {
             try {
-                val raw = fetchBytes(segment.url, headers)
+                val raw = fetchBytes(segment.url, headers, rangeHeader)
                 val key = segment.key
-                if (key != null && key.method == "AES-128" && !key.uri.isNullOrBlank()) {
+                val payload = if (key != null && key.method == "AES-128" && !key.uri.isNullOrBlank()) {
                     val keyBytes = keyCache.getOrPut(key.uri) {
                         fetchBytes(key.uri, headers)
                     }
-                    return HlsParser.decryptAes128(raw, keyBytes, key.ivHex, segment.sequenceNumber)
+                    HlsParser.decryptAes128(raw, keyBytes, key.ivHex, segment.sequenceNumber)
+                } else {
+                    raw
                 }
-                return raw
+                if (HlsSegmentSanitizer.isNonMediaErrorBody(payload)) {
+                    throw IOException("Server returned non-media response for HLS segment #${segment.index + 1}")
+                }
+                return HlsSegmentSanitizer.stripNonTsPrefix(payload)
             } catch (t: Throwable) {
                 lastError = t
                 if (attempt < 4) delay(600L * attempt)
@@ -537,20 +556,33 @@ class HlsDownloadEngine(
         }
     }
 
-    private fun fetchBytes(url: String, headers: Map<String, String>): ByteArray {
-        val req = buildRequest(url, headers)
+    private fun fetchBytes(
+        url: String,
+        headers: Map<String, String>,
+        rangeHeader: String? = null
+    ): ByteArray {
+        val req = buildRequest(url, headers, rangeHeader)
         client.newCall(req).execute().use { res ->
-            if (!res.isSuccessful) throw IOException("HTTP ${res.code} downloading segment")
+            if (!res.isSuccessful && res.code != 206) {
+                throw IOException("HTTP ${res.code} downloading segment")
+            }
             return res.body?.bytes() ?: throw IOException("Empty segment response")
         }
     }
 
-    private fun buildRequest(url: String, headers: Map<String, String>): Request {
+    private fun buildRequest(
+        url: String,
+        headers: Map<String, String>,
+        rangeHeader: String? = null
+    ): Request {
         val builder = Request.Builder().url(url)
         headers.forEach { (k, v) ->
             if (k.isNotBlank() && v.isNotBlank() && !k.equals("Range", ignoreCase = true)) {
                 builder.header(k, v)
             }
+        }
+        if (!rangeHeader.isNullOrBlank()) {
+            builder.header("Range", rangeHeader)
         }
         return builder.build()
     }
