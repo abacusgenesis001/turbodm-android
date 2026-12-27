@@ -270,6 +270,55 @@ class SegmentedDownloadEngineTest {
     }
 
     @Test
+    fun hlsEngine_rejectsTruncatedRemuxAndPreservesFullStream() = runTest {
+        val engine = HlsDownloadEngine(
+            client = OkHttpClient(),
+            remuxer = null,
+            chunkRemuxer = { _, dir, desiredMp4Name, _, _ ->
+                // Simulate MediaExtractor stopping early and returning only ~10 KB out of 256 KB!
+                val tiny = File(dir, desiredMp4Name).apply { writeBytes(ByteArray(10 * 1024)) }
+                com.turbodm.downloader.engine.HlsRemuxResult(
+                    fileName = tiny.name,
+                    fileSize = tiny.length(),
+                    mimeType = "video/mp4",
+                    exportedUri = null
+                )
+            }
+        )
+        val task = DownloadTask(
+            url = "http://127.0.0.1:$port/hls/master.m3u8",
+            fileName = "full_movie.mp4",
+            saveDir = tempDir.absolutePath,
+            maxConnections = 4,
+            isHls = true
+        )
+
+        val result = engine.download(task) {}
+        assertEquals(DownloadStatus.COMPLETED, result.status)
+        // Must reject the truncated 10 KB MP4 and save the FULL 256 KB .ts stream intact!
+        assertEquals("full_movie.ts", result.fileName)
+        assertEquals("video/mp2t", result.mimeType)
+        assertEquals(hlsExpected.size.toLong(), result.totalBytes)
+        assertEquals(hlsExpected.size.toLong(), result.downloadedBytes)
+        assertArrayEquals(hlsExpected, File(result.saveDir, result.fileName).readBytes())
+    }
+
+    @Test
+    fun hlsEngine_isValidExistingChunk_rejectsHtmlErrorPayloads() {
+        val bad = File(tempDir, "bad_chunk.chunk").apply {
+            writeBytes("<!DOCTYPE html><html>403 Forbidden</html>".toByteArray())
+        }
+        val good = File(tempDir, "good_chunk.chunk").apply {
+            writeBytes(ByteArray(188 * 2) { idx -> if (idx % 188 == 0) 0x47 else 0x11 })
+        }
+        val empty = File(tempDir, "empty.chunk").apply { writeBytes(ByteArray(0)) }
+
+        assertTrue(!HlsDownloadEngine.isValidExistingChunk(bad))
+        assertTrue(!HlsDownloadEngine.isValidExistingChunk(empty))
+        assertTrue(HlsDownloadEngine.isValidExistingChunk(good))
+    }
+
+    @Test
     fun segmentedDownload_runsPartsSimultaneouslyInParallel() = runTest {
         val inFlight = AtomicInteger(0)
         val peakInFlight = AtomicInteger(0)

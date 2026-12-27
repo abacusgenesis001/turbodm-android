@@ -176,7 +176,7 @@ class ConcatenatedFileReader(
             val fileStart = prefixSums[fileIdx]
             val fileEnd = prefixSums[fileIdx + 1]
             val localPos = curPos - fileStart
-            val available = (fileEnd - curPos).toInt().coerceAtMost(remaining)
+            val available = minOf(fileEnd - curPos, remaining.toLong()).toInt()
             val raf = ensureOpen(fileIdx)
             raf.seek(localPos)
             val n = raf.read(buffer, dstOffset, available)
@@ -242,6 +242,40 @@ private class ChunkedMediaDataSource(
 }
 
 /**
+ * Pure Kotlin completeness guard preventing truncated remuxes (e.g., `MediaExtractor` stopping
+ * early at 12 seconds / 1.35 MB on a 3 GB HLS stream) from being accepted and causing chunk deletion.
+ */
+object RemuxValidator {
+    const val MIN_OUTPUT_BYTES = 1024L
+    const val MIN_SIZE_RATIO_PERCENT = 75L // MPEG-TS container overhead is normally 5-18%
+    const val MIN_DURATION_RATIO_PERCENT = 90L
+
+    fun isOutputComplete(
+        outputBytes: Long,
+        inputBytes: Long,
+        outputDurationUs: Long = 0L,
+        expectedDurationUs: Long = 0L
+    ): Boolean {
+        if (outputBytes <= MIN_OUTPUT_BYTES) return false
+        if (inputBytes > 0L && outputBytes * 100L < inputBytes * MIN_SIZE_RATIO_PERCENT) {
+            return false
+        }
+        if (expectedDurationUs > 0L && outputDurationUs > 0L &&
+            outputDurationUs * 100L < expectedDurationUs * MIN_DURATION_RATIO_PERCENT
+        ) {
+            return false
+        }
+        return true
+    }
+}
+
+enum class RemuxOutcome {
+    OK,
+    TRUNCATED,
+    FAILED
+}
+
+/**
  * Losslessly remuxes downloaded MPEG-TS (.ts) videos into standard seek-indexed MP4 (.mp4)
  * containers using Android's built-in MediaExtractor + MediaMuxer (no re-encoding, zero FFmpeg bloat).
  *
@@ -250,6 +284,7 @@ private class ChunkedMediaDataSource(
  * - Preserves initial A/V offset and handles HLS `#EXT-X-DISCONTINUITY` via shared epochs
  * - Supports reading directly from HLS `.chunk` files via [MediaDataSource] and writing directly
  *   to a `MediaStore` [FileDescriptor] to eliminate redundant multi-gigabyte disk copies.
+ * - Strictly validates output duration and size so a truncated remux never deletes source chunks.
  */
 object TsToMp4Remuxer {
 
@@ -271,16 +306,18 @@ object TsToMp4Remuxer {
         estimatedDurationUs: Long = 0L,
         onProgress: ((Int) -> Unit)? = null
     ): Boolean {
-        if (!inputFile.exists() || inputFile.length() == 0L) return false
+        val inputSize = inputFile.length()
+        if (!inputFile.exists() || inputSize == 0L) return false
         if (outputMp4.exists()) outputMp4.delete()
         return remuxInternal(
             configureExtractor = { it.setDataSource(inputFile.absolutePath) },
             createMuxer = { MediaMuxer(outputMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4) },
+            inputBytes = inputSize,
             estimatedDurationUs = estimatedDurationUs,
             onProgress = onProgress,
             onFailure = { runCatching { outputMp4.delete() } },
-            validateOutput = { outputMp4.exists() && outputMp4.length() > 1024L }
-        )
+            outputSizeProvider = { if (outputMp4.exists()) outputMp4.length() else 0L }
+        ) == RemuxOutcome.OK
     }
 
     fun remuxChunks(
@@ -290,7 +327,8 @@ object TsToMp4Remuxer {
         onProgress: ((Int) -> Unit)? = null
     ): Boolean {
         val reader = ConcatenatedFileReader(chunkFiles)
-        if (reader.totalSize == 0L) {
+        val inputSize = reader.totalSize
+        if (inputSize == 0L) {
             reader.close()
             return false
         }
@@ -300,11 +338,12 @@ object TsToMp4Remuxer {
             remuxInternal(
                 configureExtractor = { it.setDataSource(dataSource) },
                 createMuxer = { MediaMuxer(outputMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4) },
+                inputBytes = inputSize,
                 estimatedDurationUs = estimatedDurationUs,
                 onProgress = onProgress,
                 onFailure = { runCatching { outputMp4.delete() } },
-                validateOutput = { outputMp4.exists() && outputMp4.length() > 1024L }
-            )
+                outputSizeProvider = { if (outputMp4.exists()) outputMp4.length() else 0L }
+            ) == RemuxOutcome.OK
         } finally {
             runCatching { dataSource.close() }
         }
@@ -315,21 +354,25 @@ object TsToMp4Remuxer {
         outputFd: FileDescriptor,
         estimatedDurationUs: Long = 0L,
         onProgress: ((Int) -> Unit)? = null
-    ): Boolean {
+    ): RemuxOutcome {
         val reader = ConcatenatedFileReader(chunkFiles)
-        if (reader.totalSize == 0L) {
+        val inputSize = reader.totalSize
+        if (inputSize == 0L) {
             reader.close()
-            return false
+            return RemuxOutcome.FAILED
         }
         val dataSource = ChunkedMediaDataSource(reader)
         return try {
             remuxInternal(
                 configureExtractor = { it.setDataSource(dataSource) },
                 createMuxer = { MediaMuxer(outputFd, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4) },
+                inputBytes = inputSize,
                 estimatedDurationUs = estimatedDurationUs,
                 onProgress = onProgress,
                 onFailure = {},
-                validateOutput = { true }
+                outputSizeProvider = {
+                    runCatching { android.system.Os.fstat(outputFd).st_size }.getOrDefault(-1L)
+                }
             )
         } finally {
             runCatching { dataSource.close() }
@@ -339,11 +382,12 @@ object TsToMp4Remuxer {
     private fun remuxInternal(
         configureExtractor: (MediaExtractor) -> Unit,
         createMuxer: () -> MediaMuxer,
+        inputBytes: Long,
         estimatedDurationUs: Long,
         onProgress: ((Int) -> Unit)?,
         onFailure: () -> Unit,
-        validateOutput: () -> Boolean
-    ): Boolean {
+        outputSizeProvider: () -> Long
+    ): RemuxOutcome {
         val extractor = MediaExtractor()
         var muxer: MediaMuxer? = null
         var muxerStarted = false
@@ -351,7 +395,7 @@ object TsToMp4Remuxer {
         return try {
             configureExtractor(extractor)
             val trackCount = extractor.trackCount
-            if (trackCount <= 0) return false
+            if (trackCount <= 0) return RemuxOutcome.FAILED
 
             val selectedTracks = mutableListOf<Pair<Int, MediaFormat>>()
             var maxBufSize = MIN_BUFFER_SIZE
@@ -373,11 +417,11 @@ object TsToMp4Remuxer {
                 }
             }
 
-            if (selectedTracks.isEmpty()) return false
+            if (selectedTracks.isEmpty()) return RemuxOutcome.FAILED
             val hasVideo = selectedTracks.any {
                 it.second.getString(MediaFormat.KEY_MIME).orEmpty().startsWith("video/")
             }
-            if (!hasVideo) return false
+            if (!hasVideo) return RemuxOutcome.FAILED
 
             val activeMuxer = createMuxer()
             muxer = activeMuxer
@@ -405,6 +449,7 @@ object TsToMp4Remuxer {
             val buffer = ByteBuffer.allocateDirect(maxBufSize.coerceAtMost(MAX_BUFFER_SIZE))
             val info = MediaCodec.BufferInfo()
             var writtenSamples = 0L
+            var maxWrittenPtsUs = 0L
             var seenFirstVideoKeyframe = false
             var skippedNonSyncVideoFrames = 0
 
@@ -447,6 +492,7 @@ object TsToMp4Remuxer {
                     val dstTrack = trackMap[sample.srcTrack] ?: continue
                     val isVideo = isVideoTrack[sample.srcTrack] == true
                     val ptsUs = normalizer.mapTimestampUs(sample.srcTrack, sample.rawPtsUs, isVideo)
+                    if (ptsUs > maxWrittenPtsUs) maxWrittenPtsUs = ptsUs
                     val codecFlags = mapFlags(sample.flags)
                     info.set(0, sample.data.size, ptsUs, codecFlags)
                     activeMuxer.writeSampleData(dstTrack, ByteBuffer.wrap(sample.data), info)
@@ -483,6 +529,7 @@ object TsToMp4Remuxer {
 
                 val rawPts = extractor.sampleTime.coerceAtLeast(0L)
                 val ptsUs = normalizer.mapTimestampUs(srcTrack, rawPts, isVideo)
+                if (ptsUs > maxWrittenPtsUs) maxWrittenPtsUs = ptsUs
                 val codecFlags = mapFlags(flags)
 
                 info.set(0, sampleSize, ptsUs, codecFlags)
@@ -506,7 +553,16 @@ object TsToMp4Remuxer {
 
             if (writtenSamples == 0L) {
                 onFailure()
-                return false
+                return RemuxOutcome.FAILED
+            }
+
+            // Check duration BEFORE stopping/accepting so an early MediaExtractor EOF (e.g. 12s
+            // out of 2.5h) is rejected immediately without wasting time finalizing a broken MP4.
+            if (estimatedDurationUs > 0L &&
+                maxWrittenPtsUs * 100L < estimatedDurationUs * RemuxValidator.MIN_DURATION_RATIO_PERCENT
+            ) {
+                onFailure()
+                return RemuxOutcome.TRUNCATED
             }
 
             onProgress?.invoke(99)
@@ -515,12 +571,27 @@ object TsToMp4Remuxer {
             activeMuxer.release()
             muxer = null
 
-            val ok = validateOutput()
-            if (!ok) onFailure()
-            ok
+            val outBytes = outputSizeProvider()
+            val complete = if (outBytes >= 0L) {
+                RemuxValidator.isOutputComplete(
+                    outputBytes = outBytes,
+                    inputBytes = inputBytes,
+                    outputDurationUs = maxWrittenPtsUs,
+                    expectedDurationUs = estimatedDurationUs
+                )
+            } else {
+                // If fstat isn't available on a quirky fd, caller MUST verify final MediaStore size.
+                true
+            }
+            if (!complete) {
+                onFailure()
+                RemuxOutcome.TRUNCATED
+            } else {
+                RemuxOutcome.OK
+            }
         } catch (_: Throwable) {
             onFailure()
-            false
+            RemuxOutcome.FAILED
         } finally {
             runCatching { extractor.release() }
             if (muxer != null) {

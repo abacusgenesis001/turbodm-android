@@ -44,11 +44,14 @@ class TurboDownloadManager(
     private val hlsEngine = HlsDownloadEngine(
         client = client,
         chunkRemuxer = { chunkFiles, dir, desiredMp4Name, estimatedDurationUs, onProgress ->
+            val inputBytes = chunkFiles.sumOf { it.length() }
+            var outcome = RemuxOutcome.FAILED
+
             // Fast path on Android 10+: remux directly from chunks into public Downloads/TurboDM
             // (eliminates both intermediate .ts concatenation AND the post-download copy pass!).
             val pending = MediaStoreExporter.createPendingDownload(context, desiredMp4Name, "video/mp4")
             if (pending != null) {
-                val pfdOk = runCatching {
+                outcome = runCatching {
                     context.contentResolver.openFileDescriptor(pending.uri, "rw")?.use { pfd ->
                         TsToMp4Remuxer.remuxChunksToFd(
                             chunkFiles = chunkFiles,
@@ -56,11 +59,11 @@ class TurboDownloadManager(
                             estimatedDurationUs = estimatedDurationUs,
                             onProgress = onProgress
                         )
-                    } ?: false
-                }.getOrDefault(false)
-                if (pfdOk) {
+                    } ?: RemuxOutcome.FAILED
+                }.getOrDefault(RemuxOutcome.FAILED)
+                if (outcome == RemuxOutcome.OK) {
                     val size = MediaStoreExporter.finalizePendingDownload(context, pending.uri)
-                    if (size > 1024L) {
+                    if (RemuxValidator.isOutputComplete(outputBytes = size, inputBytes = inputBytes)) {
                         return@HlsDownloadEngine HlsRemuxResult(
                             fileName = pending.displayName,
                             fileSize = size,
@@ -68,8 +71,14 @@ class TurboDownloadManager(
                             exportedUri = pending.uri.toString()
                         )
                     }
+                    outcome = RemuxOutcome.TRUNCATED
                 }
                 MediaStoreExporter.abortPendingDownload(context, pending.uri)
+            }
+
+            // Do not waste minutes retrying the exact same stream if MediaExtractor already stopped early!
+            if (outcome == RemuxOutcome.TRUNCATED) {
+                return@HlsDownloadEngine null
             }
 
             // Fallback: remux directly from chunks into local MP4 (still skips intermediate .ts!).
@@ -81,7 +90,9 @@ class TurboDownloadManager(
                 estimatedDurationUs = estimatedDurationUs,
                 onProgress = onProgress
             )
-            if (localOk && localMp4.exists() && localMp4.length() > 1024L) {
+            if (localOk && localMp4.exists() &&
+                RemuxValidator.isOutputComplete(outputBytes = localMp4.length(), inputBytes = inputBytes)
+            ) {
                 HlsRemuxResult(
                     fileName = localName,
                     fileSize = localMp4.length(),

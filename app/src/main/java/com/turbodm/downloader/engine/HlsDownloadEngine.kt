@@ -104,21 +104,32 @@ class HlsDownloadEngine(
 
             val totalSegments = media.segments.size
             val workerCount = task.maxConnections.coerceIn(1, 16).coerceAtMost(totalSegments)
-            val initFile = if (media.initMapUrl != null) File(tempDir, "init.mp4") else null
-            if (initFile != null && !initFile.exists()) {
-                initFile.writeBytes(fetchBytes(media.initMapUrl!!, task.headers))
+            val uniqueInitUrls = media.segments.mapNotNull { it.initMapUrl }
+                .ifEmpty { listOfNotNull(media.initMapUrl) }
+                .distinct()
+            val initFilesByUrl = linkedMapOf<String, File>()
+            uniqueInitUrls.forEachIndexed { idx, mapUrl ->
+                val f = File(tempDir, if (idx == 0) "init.mp4" else "init_$idx.mp4")
+                if (!f.exists() || f.length() == 0L) {
+                    f.writeBytes(fetchBytes(mapUrl, task.headers))
+                }
+                initFilesByUrl[mapUrl] = f
             }
 
             val keyCache = ConcurrentHashMap<String, ByteArray>()
             val completedCount = AtomicInteger(0)
             val totalDownloadedBytes = AtomicLong(0L)
 
-            // Account for previously downloaded segments on resume.
+            // Account for previously downloaded valid segments on resume; delete corrupt HTML/error chunks.
+            val validChunkFlags = BooleanArray(totalSegments)
             media.segments.forEach { seg ->
                 val f = segmentFile(tempDir, seg.index)
-                if (f.exists() && f.length() > 0L) {
+                if (isValidExistingChunk(f)) {
+                    validChunkFlags[seg.index] = true
                     completedCount.incrementAndGet()
                     totalDownloadedBytes.addAndGet(f.length())
+                } else if (f.exists()) {
+                    runCatching { f.delete() }
                 }
             }
 
@@ -160,8 +171,8 @@ class HlsDownloadEngine(
                 var doneHere = 0
                 var bytesHere = 0L
                 for (c in start..end) {
-                    val f = segmentFile(tempDir, c)
-                    if (f.exists() && f.length() > 0L) {
+                    if (validChunkFlags[c]) {
+                        val f = segmentFile(tempDir, c)
                         doneHere++
                         bytesHere += f.length()
                     }
@@ -186,8 +197,7 @@ class HlsDownloadEngine(
                 // First take next unfinished chunk from this worker's own range.
                 while (part.nextChunk <= part.endChunk) {
                     val candidate = part.nextChunk++
-                    val f = segmentFile(tempDir, candidate)
-                    if (!f.exists() || f.length() == 0L) {
+                    if (!validChunkFlags[candidate]) {
                         return@synchronized candidate
                     }
                 }
@@ -279,6 +289,7 @@ class HlsDownloadEngine(
                                 windowBytes += data.size.toLong()
                                 val dt = (System.nanoTime() - windowStart) / 1_000_000_000.0
                                 synchronized(partLock) {
+                                    validChunkFlags[chunkIdx] = true
                                     part.bytesInPart += data.size.toLong()
                                     part.completedInPart++
                                     if (dt >= 0.25) {
@@ -344,6 +355,7 @@ class HlsDownloadEngine(
                 if (!f.exists()) throw IOException("Missing HLS segment #${seg.index + 1}")
                 f
             }
+            val totalChunkBytes = orderedChunks.sumOf { it.length() }
             val firstChunkHead = runCatching {
                 val first = orderedChunks.first()
                 val buf = ByteArray(minOf(16L, first.length()).toInt())
@@ -364,6 +376,7 @@ class HlsDownloadEngine(
             var finalSize = 0L
             var finalExportedUri: String? = null
             var remuxedDirectly = false
+            var remuxedLegacy = false
 
             // Fast path: 1-pass direct chunk -> MP4 remux (skips intermediate .ts concatenation AND
             // writes directly into public Downloads/TurboDM via MediaStore fd on Android 10+).
@@ -391,7 +404,12 @@ class HlsDownloadEngine(
                     }
                 }.getOrNull()
 
-                if (remuxResult != null && remuxResult.fileSize > 1024L) {
+                if (remuxResult != null &&
+                    RemuxValidator.isOutputComplete(
+                        outputBytes = remuxResult.fileSize,
+                        inputBytes = totalChunkBytes
+                    )
+                ) {
                     remuxedDirectly = true
                     finalName = remuxResult.fileName
                     finalSize = remuxResult.fileSize
@@ -412,17 +430,24 @@ class HlsDownloadEngine(
                 val copyBuf = ByteArray(256 * 1024)
                 val totalSegCount = orderedChunks.size.coerceAtLeast(1)
                 var lastPct = -1
+                var lastInitUrl: String? = null
                 BufferedOutputStream(FileOutputStream(outputFile), 256 * 1024).use { out ->
-                    if (initFile != null && initFile.exists()) {
-                        initFile.inputStream().use { input ->
-                            while (true) {
-                                val r = input.read(copyBuf)
-                                if (r <= 0) break
-                                out.write(copyBuf, 0, r)
+                    media.segments.forEachIndexed { idx, seg ->
+                        val segInitUrl = seg.initMapUrl ?: media.initMapUrl
+                        if (segInitUrl != null && segInitUrl != lastInitUrl) {
+                            val initFile = initFilesByUrl[segInitUrl]
+                            if (initFile != null && initFile.exists()) {
+                                initFile.inputStream().use { input ->
+                                    while (true) {
+                                        val r = input.read(copyBuf)
+                                        if (r <= 0) break
+                                        out.write(copyBuf, 0, r)
+                                    }
+                                }
                             }
+                            lastInitUrl = segInitUrl
                         }
-                    }
-                    orderedChunks.forEachIndexed { idx, f ->
+                        val f = orderedChunks[idx]
                         f.inputStream().use { input ->
                             while (true) {
                                 val r = input.read(copyBuf)
@@ -452,11 +477,17 @@ class HlsDownloadEngine(
                     val mp4CandidateName = SegmentedDownloadEngine.uniqueFileName(dir, desiredMp4Name)
                     val mp4File = File(dir, mp4CandidateName)
                     val ok = runCatching { remuxer.invoke(outputFile, mp4File) }.getOrDefault(false)
-                    if (ok && mp4File.exists() && mp4File.length() > 1024L) {
+                    if (ok && mp4File.exists() &&
+                        RemuxValidator.isOutputComplete(
+                            outputBytes = mp4File.length(),
+                            inputBytes = totalChunkBytes
+                        )
+                    ) {
                         runCatching { outputFile.delete() }
                         finalFile = mp4File
                         finalName = mp4CandidateName
                         finalMime = "video/mp4"
+                        remuxedLegacy = true
                     } else {
                         runCatching { mp4File.delete() }
                     }
@@ -464,7 +495,20 @@ class HlsDownloadEngine(
                 finalSize = finalFile.length()
             }
 
-            // Clean up temp chunk directory.
+            // HARD DATA-LOSS GUARD: never delete downloaded .chunk files if the final output is
+            // unexpectedly smaller than the downloaded chunks (e.g., 1.35 MB out of 3 GB!).
+            val outputSafeToClean = if (remuxedDirectly || remuxedLegacy) {
+                RemuxValidator.isOutputComplete(outputBytes = finalSize, inputBytes = totalChunkBytes)
+            } else {
+                finalSize >= totalChunkBytes && finalSize > 0L
+            }
+            if (!outputSafeToClean) {
+                throw IOException(
+                    "Finalized file ($finalSize bytes) was incomplete compared to downloaded chunks ($totalChunkBytes bytes); kept temporary chunks safe."
+                )
+            }
+
+            // Clean up temp chunk directory only AFTER output completeness is verified.
             tempDir.deleteRecursively()
 
             val completed = task.copy(
@@ -589,4 +633,28 @@ class HlsDownloadEngine(
 
     private fun segmentFile(tempDir: File, index: Int): File =
         File(tempDir, String.format("seg_%06d.chunk", index))
+
+    companion object {
+        fun isValidExistingChunk(file: File): Boolean {
+            if (!file.exists()) return false
+            val len = file.length()
+            if (len <= 0L) return false
+            // Large chunks (> 64 KB) are skipped fast without reading disk; small chunks get checked
+            // for leftover HTML/JSON/#EXTM3U error pages from earlier downloads.
+            if (len > 64L * 1024L) return true
+            return runCatching {
+                val sampleSize = minOf(len, 256L).toInt()
+                val head = ByteArray(sampleSize)
+                file.inputStream().use { input ->
+                    var off = 0
+                    while (off < sampleSize) {
+                        val n = input.read(head, off, sampleSize - off)
+                        if (n <= 0) break
+                        off += n
+                    }
+                    !HlsSegmentSanitizer.isNonMediaErrorBody(if (off == sampleSize) head else head.copyOf(off))
+                }
+            }.getOrDefault(false)
+        }
+    }
 }

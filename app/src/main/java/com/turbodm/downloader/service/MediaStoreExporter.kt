@@ -205,7 +205,6 @@ object MediaStoreExporter {
         totalBytes: Long,
         onProgress: ((Int) -> Unit)?
     ): Long {
-        var copiedBytes = 0L
         var lastPct = -1
         val channelCopied = runCatching {
             FileInputStream(source).use { fis ->
@@ -232,8 +231,10 @@ object MediaStoreExporter {
         if (channelCopied == totalBytes) return channelCopied
 
         // Fallback buffered stream if FileChannel.transferTo wasn't fully supported on this fd.
-        copiedBytes = 0L
+        // Truncate before rewinding so partial bytes from an aborted transfer cannot linger.
+        var copiedBytes = 0L
         lastPct = -1
+        runCatching { outStream.channel.truncate(0L) }
         outStream.channel.position(0L)
         val buf = ByteArray(1024 * 1024) // 1 MB
         source.inputStream().use { input ->
@@ -302,13 +303,15 @@ object MediaStoreExporter {
                         }
                     }
                 }
+                if (copiedBytes != totalBytes || copiedBytes <= 0L) {
+                    abortPendingDownload(context, uri)
+                    return null
+                }
                 finalizePendingDownload(context, uri)
                 onProgress?.invoke(100)
 
                 // Remove redundant internal staging copy once public copy is verified complete.
-                if (copiedBytes == totalBytes && copiedBytes > 0L) {
-                    runCatching { source.delete() }
-                }
+                runCatching { source.delete() }
                 uri.toString()
             } else {
                 val publicDir = File(
@@ -318,14 +321,15 @@ object MediaStoreExporter {
                 if (!publicDir.exists()) publicDir.mkdirs()
                 val dest = File(publicDir, task.fileName)
                 if (dest.absolutePath != source.absolutePath) {
-                    var copiedBytes = 0L
-                    FileOutputStream(dest).use { out ->
-                        copiedBytes = copyFileFast(source, out, totalBytes, onProgress)
+                    val copiedBytes = FileOutputStream(dest).use { out ->
+                        copyFileFast(source, out, totalBytes, onProgress)
+                    }
+                    if (copiedBytes != totalBytes || !dest.exists() || dest.length() != totalBytes) {
+                        runCatching { dest.delete() }
+                        return null
                     }
                     onProgress?.invoke(100)
-                    if (dest.exists() && copiedBytes == totalBytes) {
-                        runCatching { source.delete() }
-                    }
+                    runCatching { source.delete() }
                 }
                 Uri.fromFile(dest).toString()
             }

@@ -204,4 +204,52 @@ class TsToMp4RemuxerTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun remuxValidator_rejectsTruncatedSizeAndDurationAndAcceptsCompleteOutputs() {
+        val threeGb = 3_000_000_000L
+        val twoPointFiveHoursUs = 9_000_000_000L
+
+        // Exact reported bug: 1.35 MB / 12 seconds out of 3 GB / 2.5 hours MUST be rejected!
+        org.junit.Assert.assertFalse(
+            com.turbodm.downloader.engine.RemuxValidator.isOutputComplete(
+                outputBytes = 1_350_000L,
+                inputBytes = threeGb,
+                outputDurationUs = 12_000_000L,
+                expectedDurationUs = twoPointFiveHoursUs
+            )
+        )
+        // Truncated by size even if duration unknown
+        org.junit.Assert.assertFalse(
+            com.turbodm.downloader.engine.RemuxValidator.isOutputComplete(
+                outputBytes = 1_500_000_000L,
+                inputBytes = threeGb
+            )
+        )
+        // Truncated by duration even if size looks plausible
+        org.junit.Assert.assertFalse(
+            com.turbodm.downloader.engine.RemuxValidator.isOutputComplete(
+                outputBytes = 2_700_000_000L,
+                inputBytes = threeGb,
+                outputDurationUs = 1_200_000_000L,
+                expectedDurationUs = twoPointFiveHoursUs
+            )
+        )
+        // Normal TS -> MP4 remux (~90% size, ~99% duration) MUST pass!
+        assertTrue(
+            com.turbodm.downloader.engine.RemuxValidator.isOutputComplete(
+                outputBytes = 2_700_000_000L,
+                inputBytes = threeGb,
+                outputDurationUs = 8_950_000_000L,
+                expectedDurationUs = twoPointFiveHoursUs
+            )
+        )
+        // Tiny/empty output rejected
+        org.junit.Assert.assertFalse(
+            com.turbodm.downloader.engine.RemuxValidator.isOutputComplete(
+                outputBytes = 512L,
+                inputBytes = 500L
+            )
+        )
+    }
 }

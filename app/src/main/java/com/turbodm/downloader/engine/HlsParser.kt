@@ -26,7 +26,8 @@ data class HlsMediaSegment(
     val durationSec: Double,
     val key: HlsKey? = null,
     val byteRangeStart: Long? = null,
-    val byteRangeEnd: Long? = null // inclusive
+    val byteRangeEnd: Long? = null, // inclusive
+    val initMapUrl: String? = null
 )
 
 sealed class HlsPlaylist {
@@ -108,7 +109,8 @@ object HlsParser {
         var pendingDuration = 0.0
         var hasExtInf = false
         var currentKey: HlsKey? = null
-        var initMapUrl: String? = null
+        var firstInitMapUrl: String? = null
+        var currentInitMapUrl: String? = null
         var unsupportedEncryption = false
         var pendingByteRange: Pair<Long, Long?>? = null // length to explicit startOffset
         val lastByteRangeEndByUrl = mutableMapOf<String, Long>()
@@ -120,7 +122,11 @@ object HlsParser {
                 }
                 line.startsWith("#EXT-X-MAP:") -> {
                     val attrs = parseAttributes(line.substringAfter(":"))
-                    attrs["URI"]?.let { initMapUrl = resolveUrl(baseUrl, it) }
+                    attrs["URI"]?.let {
+                        val resolved = resolveUrl(baseUrl, it)
+                        if (firstInitMapUrl == null) firstInitMapUrl = resolved
+                        currentInitMapUrl = resolved
+                    }
                 }
                 line.startsWith("#EXT-X-KEY:") -> {
                     val attrs = parseAttributes(line.substringAfter(":"))
@@ -172,7 +178,8 @@ object HlsParser {
                             durationSec = pendingDuration,
                             key = currentKey,
                             byteRangeStart = brStart,
-                            byteRangeEnd = brEnd
+                            byteRangeEnd = brEnd,
+                            initMapUrl = currentInitMapUrl
                         )
                     )
                     seqOffset++
@@ -185,7 +192,7 @@ object HlsParser {
 
         return HlsPlaylist.Media(
             segments = segments,
-            initMapUrl = initMapUrl,
+            initMapUrl = firstInitMapUrl,
             mediaSequenceStart = seqStart,
             isEncryptedUnsupported = unsupportedEncryption
         )

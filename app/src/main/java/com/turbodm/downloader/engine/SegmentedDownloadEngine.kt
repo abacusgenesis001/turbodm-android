@@ -199,6 +199,7 @@ class SegmentedDownloadEngine(
             val rangeRejected = AtomicBoolean(false)
             val fatalError = AtomicReference<Throwable?>(null)
             val activeWorkers = java.util.concurrent.atomic.AtomicInteger(0)
+            val directTruncateLock = java.util.concurrent.locks.ReentrantReadWriteLock()
 
             // Snapshot & EWMA speed reporter coroutine.
             val reporterJob = launch(Dispatchers.IO) {
@@ -254,22 +255,29 @@ class SegmentedDownloadEngine(
                                     segment = segment,
                                     partFile = actualPartFile,
                                     directOutput = activeDirectOutput,
+                                    directTruncateLock = directTruncateLock,
                                     coordinator = coordinator,
                                     taskLimiter = taskLimiter,
                                     globalLimiter = globalSpeedLimiter,
                                     supportsRange = task.resumable && !rangeRejected.get(),
                                     isRangeRejected = { rangeRejected.get() },
                                     onRangeRejected = {
-                                        if (rangeRejected.compareAndSet(false, true)) {
-                                            val single = coordinator.resetToSingleStream(task.totalBytes)
-                                            pendingQueue.clear()
-                                            task = task.copy(resumable = false)
-                                            if (activeDirectOutput != null) {
-                                                runCatching { activeDirectOutput.truncateToZero() }
-                                            } else {
-                                                actualPartFile.delete()
+                                        val wl = directTruncateLock.writeLock()
+                                        wl.lock()
+                                        try {
+                                            if (rangeRejected.compareAndSet(false, true)) {
+                                                val single = coordinator.resetToSingleStream(task.totalBytes)
+                                                pendingQueue.clear()
+                                                task = task.copy(resumable = false)
+                                                if (activeDirectOutput != null) {
+                                                    runCatching { activeDirectOutput.truncateToZero() }
+                                                } else {
+                                                    actualPartFile.delete()
+                                                }
+                                                pendingQueue.add(single)
                                             }
-                                            pendingQueue.add(single)
+                                        } finally {
+                                            wl.unlock()
                                         }
                                     }
                                 )
@@ -402,6 +410,7 @@ class SegmentedDownloadEngine(
         segment: DownloadSegment,
         partFile: File,
         directOutput: DirectDownloadOutput?,
+        directTruncateLock: java.util.concurrent.locks.ReentrantReadWriteLock,
         coordinator: SegmentCoordinator,
         taskLimiter: SpeedLimiter,
         globalLimiter: SpeedLimiter?,
@@ -467,19 +476,28 @@ class SegmentedDownloadEngine(
                                 if (read == -1) break
                                 if (read == 0) continue
 
-                                val reservation = coordinator.reserveWrite(liveSeg.id, read, segSpeed)
-                                    ?: break
-
-                                try {
-                                    if (directOutput != null) {
-                                        directOutput.writeAt(reservation.offset, buffer, reservation.length)
-                                    } else {
-                                        localRaf!!.seek(reservation.offset)
-                                        localRaf.write(buffer, 0, reservation.length)
+                                val rl = directTruncateLock.readLock()
+                                rl.lock()
+                                val reservation = try {
+                                    if (supportsRange && isRangeRejected()) {
+                                        return@coroutineScope false
                                     }
-                                } catch (io: IOException) {
-                                    coordinator.rollbackWrite(liveSeg.id, reservation.length)
-                                    throw io
+                                    val res = coordinator.reserveWrite(liveSeg.id, read, segSpeed)
+                                        ?: break
+                                    try {
+                                        if (directOutput != null) {
+                                            directOutput.writeAt(res.offset, buffer, res.length)
+                                        } else {
+                                            localRaf!!.seek(res.offset)
+                                            localRaf.write(buffer, 0, res.length)
+                                        }
+                                    } catch (io: IOException) {
+                                        coordinator.rollbackWrite(liveSeg.id, res.length)
+                                        throw io
+                                    }
+                                    res
+                                } finally {
+                                    rl.unlock()
                                 }
 
                                 windowBytes += reservation.length

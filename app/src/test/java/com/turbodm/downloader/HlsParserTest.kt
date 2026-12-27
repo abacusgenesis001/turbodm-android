@@ -135,4 +135,26 @@ class HlsParserTest {
         assertFalse(com.turbodm.downloader.engine.HlsSegmentSanitizer.isNonMediaErrorBody(tsPayload))
         assertFalse(com.turbodm.downloader.engine.HlsSegmentSanitizer.isNonMediaErrorBody(fmp4))
     }
+
+    @Test
+    fun parseMediaPlaylist_tracksPerSegmentInitMapUrls() {
+        val m3u8 = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:6
+            #EXT-X-MAP:URI="intro_init.mp4"
+            #EXTINF:6.0,
+            intro_0.m4s
+            #EXT-X-MAP:URI="main_init.mp4"
+            #EXTINF:6.0,
+            main_0.m4s
+            #EXTINF:6.0,
+            main_1.m4s
+        """.trimIndent()
+
+        val media = HlsParser.parse(m3u8, "https://video.example/hls/list.m3u8") as HlsPlaylist.Media
+        assertEquals("https://video.example/hls/intro_init.mp4", media.initMapUrl)
+        assertEquals("https://video.example/hls/intro_init.mp4", media.segments[0].initMapUrl)
+        assertEquals("https://video.example/hls/main_init.mp4", media.segments[1].initMapUrl)
+        assertEquals("https://video.example/hls/main_init.mp4", media.segments[2].initMapUrl)
+    }
 }
