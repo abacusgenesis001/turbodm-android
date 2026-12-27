@@ -15,6 +15,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.Closeable
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -22,16 +23,40 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
+ * Thread-safe positioned-write target backed by an OS file descriptor (e.g. a pending
+ * `MediaStore` download on Android 10+ using `Os.pwrite`). Eliminates the slow multi-gigabyte
+ * post-download copy from app-private storage into public `Downloads/TurboDM/`.
+ */
+interface DirectDownloadOutput : Closeable {
+    val uriString: String
+    val fileName: String
+    fun preallocate(totalBytes: Long)
+    fun truncateToZero()
+    fun writeAt(offset: Long, buffer: ByteArray, length: Int)
+    fun currentSize(): Long
+}
+
+interface DirectOutputProvider {
+    fun exists(uriString: String): Boolean
+    fun create(fileName: String, mimeType: String, totalBytes: Long): DirectDownloadOutput?
+    fun open(uriString: String, fileName: String): DirectDownloadOutput?
+    fun finalize(uriString: String): Long
+    fun abort(uriString: String)
+}
+
+/**
  * IDM-style multi-part HTTP download engine:
  * - Probes server for Content-Length & byte-range support
  * - Splits file into N parallel segments (1..16)
- * - Writes disjoint byte ranges directly into a single `.turbodm.part` file via RandomAccessFile
+ * - Writes disjoint byte ranges directly into the final `MediaStore` file via `Os.pwrite`
+ *   (Android 10+, instant finalization!) or a `.turbodm.part` file via `RandomAccessFile`
  * - Dynamically splits the largest remaining segment when a worker finishes early
  * - Supports safe pause/resume, ETag/Last-Modified validation, retries, and speed limiting
  */
 class SegmentedDownloadEngine(
     private val client: OkHttpClient,
-    private val probe: HttpProbe = HttpProbe(client)
+    private val probe: HttpProbe = HttpProbe(client),
+    private val directOutputProvider: DirectOutputProvider? = null
 ) {
 
     suspend fun download(
@@ -44,10 +69,14 @@ class SegmentedDownloadEngine(
 
         var task = initialTask
         val partFile = File(dir, "${task.fileName}.turbodm.part")
+        var directOutput: DirectDownloadOutput? = null
 
         try {
             // Probe server metadata if first start or missing file info.
-            val isFreshStart = task.segments.isEmpty() || !partFile.exists()
+            val existingDirectUri = task.exportedUri?.takeIf {
+                directOutputProvider != null && directOutputProvider.exists(it)
+            }
+            val isFreshStart = task.segments.isEmpty() || (existingDirectUri == null && !partFile.exists())
             if (isFreshStart || task.totalBytes <= 0L) {
                 task = task.copy(status = DownloadStatus.PROBING, speedBytesPerSec = 0L, errorMessage = null)
                 onProgress(task)
@@ -77,6 +106,7 @@ class SegmentedDownloadEngine(
                     etag = probed.etag,
                     lastModified = probed.lastModified,
                     segments = segments,
+                    exportedUri = null,
                     status = DownloadStatus.DOWNLOADING,
                     errorMessage = null
                 )
@@ -94,6 +124,8 @@ class SegmentedDownloadEngine(
                             maxConnections = task.maxConnections,
                             supportsRanges = probed.supportsRanges
                         )
+                        existingDirectUri?.let { runCatching { directOutputProvider?.abort(it) } }
+                        partFile.delete()
                         task = task.copy(
                             finalUrl = probed.finalUrl,
                             totalBytes = probed.contentLength,
@@ -102,10 +134,10 @@ class SegmentedDownloadEngine(
                             etag = probed.etag,
                             lastModified = probed.lastModified,
                             segments = freshSegments,
+                            exportedUri = null,
                             status = DownloadStatus.DOWNLOADING,
                             errorMessage = null
                         )
-                        partFile.delete()
                     } else {
                         task = task.copy(status = DownloadStatus.DOWNLOADING, errorMessage = null)
                     }
@@ -115,11 +147,46 @@ class SegmentedDownloadEngine(
                 onProgress(task)
             }
 
+            // Prefer writing straight into the final public MediaStore download (Android 10+)
+            // so completing a 1.78+ GB 8-part file takes milliseconds instead of minutes!
+            if (directOutputProvider != null && task.resumable && task.totalBytes > 0L) {
+                val resumeUri = task.exportedUri
+                val opened = if (resumeUri != null && directOutputProvider.exists(resumeUri)) {
+                    runCatching { directOutputProvider.open(resumeUri, task.fileName) }.getOrNull()
+                } else {
+                    runCatching {
+                        directOutputProvider.create(task.fileName, task.mimeType, task.totalBytes)
+                    }.getOrNull()
+                }
+                if (opened != null) {
+                    val preallocOk = runCatching {
+                        if (resumeUri == null || opened.currentSize() != task.totalBytes) {
+                            opened.preallocate(task.totalBytes)
+                        }
+                    }.isSuccess
+                    if (preallocOk) {
+                        directOutput = opened
+                        if (task.exportedUri != opened.uriString || task.fileName != opened.fileName) {
+                            task = task.copy(
+                                fileName = opened.fileName,
+                                exportedUri = opened.uriString
+                            )
+                            onProgress(task)
+                        }
+                    } else {
+                        runCatching { opened.close() }
+                        if (resumeUri == null) {
+                            runCatching { directOutputProvider.abort(opened.uriString) }
+                        }
+                    }
+                }
+            }
+
             val actualPartFile = File(dir, "${task.fileName}.turbodm.part")
             val actualFinalFile = File(dir, task.fileName)
 
-            // Pre-allocate target file for multi-part random-access writes.
-            if (task.resumable && task.totalBytes > 0L) {
+            // Fallback local pre-allocation when not writing directly to MediaStore.
+            if (directOutput == null && task.resumable && task.totalBytes > 0L) {
                 if (!actualPartFile.exists() || actualPartFile.length() != task.totalBytes) {
                     RandomAccessFile(actualPartFile, "rw").use { raf ->
                         raf.setLength(task.totalBytes)
@@ -166,6 +233,7 @@ class SegmentedDownloadEngine(
                 .filter { it.status != SegmentStatus.COMPLETED && (it.endByte < it.startByte || it.remainingBytes > 0L) }
                 .forEach { pendingQueue.add(it) }
 
+            val activeDirectOutput = directOutput
             try {
                 val jobs = (0 until workerSlots).map {
                     async(Dispatchers.IO) {
@@ -185,16 +253,22 @@ class SegmentedDownloadEngine(
                                     headers = task.headers,
                                     segment = segment,
                                     partFile = actualPartFile,
+                                    directOutput = activeDirectOutput,
                                     coordinator = coordinator,
                                     taskLimiter = taskLimiter,
                                     globalLimiter = globalSpeedLimiter,
                                     supportsRange = task.resumable && !rangeRejected.get(),
+                                    isRangeRejected = { rangeRejected.get() },
                                     onRangeRejected = {
                                         if (rangeRejected.compareAndSet(false, true)) {
                                             val single = coordinator.resetToSingleStream(task.totalBytes)
                                             pendingQueue.clear()
                                             task = task.copy(resumable = false)
-                                            actualPartFile.delete()
+                                            if (activeDirectOutput != null) {
+                                                runCatching { activeDirectOutput.truncateToZero() }
+                                            } else {
+                                                actualPartFile.delete()
+                                            }
                                             pendingQueue.add(single)
                                         }
                                     }
@@ -216,6 +290,8 @@ class SegmentedDownloadEngine(
                 jobs.awaitAll()
             } finally {
                 reporterJob.cancel()
+                runCatching { directOutput?.close() }
+                directOutput = null
             }
 
             val err = fatalError.get()
@@ -232,26 +308,52 @@ class SegmentedDownloadEngine(
                 return@coroutineScope failed
             }
 
-            // Finalize: atomically move .turbodm.part -> final filename.
-            task = task.copy(status = DownloadStatus.MERGING, speedBytesPerSec = 0L)
-            onProgress(task)
-
-            val outputFile = if (actualFinalFile.exists() && actualFinalFile.absolutePath != actualPartFile.absolutePath) {
-                val safeName = uniqueFileName(dir, task.fileName)
-                task = task.copy(fileName = safeName)
-                File(dir, safeName)
+            // Finalize:
+            // - Direct MediaStore path: simply flips IS_PENDING = 0 (~10ms, zero bytes copied!)
+            // - Local path: atomically moves .turbodm.part -> final filename.
+            val finalExportedUri: String?
+            val finalSize: Long
+            if (activeDirectOutput != null && directOutputProvider != null) {
+                task = task.copy(
+                    status = DownloadStatus.MERGING,
+                    speedBytesPerSec = 0L,
+                    mergeProgress = 99,
+                    mergeStage = "Finalizing"
+                )
+                onProgress(task)
+                finalExportedUri = activeDirectOutput.uriString
+                val statSize = directOutputProvider.finalize(finalExportedUri)
+                finalSize = if (statSize > 0L) statSize else coordinator.totalDownloaded()
             } else {
-                actualFinalFile
-            }
-            if (!actualPartFile.renameTo(outputFile)) {
-                actualPartFile.copyTo(outputFile, overwrite = true)
-                actualPartFile.delete()
+                task = task.copy(
+                    status = DownloadStatus.MERGING,
+                    speedBytesPerSec = 0L,
+                    mergeProgress = 0,
+                    mergeStage = "Finalizing"
+                )
+                onProgress(task)
+
+                val outputFile = if (actualFinalFile.exists() && actualFinalFile.absolutePath != actualPartFile.absolutePath) {
+                    val safeName = uniqueFileName(dir, task.fileName)
+                    task = task.copy(fileName = safeName)
+                    File(dir, safeName)
+                } else {
+                    actualFinalFile
+                }
+                if (!actualPartFile.renameTo(outputFile)) {
+                    actualPartFile.copyTo(outputFile, overwrite = true)
+                    actualPartFile.delete()
+                }
+                finalExportedUri = null
+                finalSize = outputFile.length()
             }
 
-            val finalSize = outputFile.length()
             val completed = task.copy(
                 totalBytes = if (task.totalBytes > 0L) task.totalBytes else finalSize,
                 downloadedBytes = finalSize,
+                exportedUri = finalExportedUri,
+                mergeProgress = 100,
+                mergeStage = null,
                 segments = coordinator.snapshot().map {
                     it.copy(
                         status = SegmentStatus.COMPLETED,
@@ -289,6 +391,8 @@ class SegmentedDownloadEngine(
             )
             onProgress(failed)
             return@coroutineScope failed
+        } finally {
+            runCatching { directOutput?.close() }
         }
     }
 
@@ -297,10 +401,12 @@ class SegmentedDownloadEngine(
         headers: Map<String, String>,
         segment: DownloadSegment,
         partFile: File,
+        directOutput: DirectDownloadOutput?,
         coordinator: SegmentCoordinator,
         taskLimiter: SpeedLimiter,
         globalLimiter: SpeedLimiter?,
         supportsRange: Boolean,
+        isRangeRejected: () -> Boolean,
         onRangeRejected: () -> Unit
     ): Boolean = coroutineScope {
         var attempt = 0
@@ -347,14 +453,16 @@ class SegmentedDownloadEngine(
                     }
                     val body = response.body ?: throw IOException("Empty response body")
 
-                    RandomAccessFile(partFile, "rw").use { raf ->
-                        body.byteStream().use { input ->
-                            val buffer = ByteArray(BUFFER_SIZE)
-                            var windowBytes = 0L
-                            var windowStart = System.nanoTime()
-                            var segSpeed = 0L
+                    val buffer = ByteArray(BUFFER_SIZE)
+                    var windowBytes = 0L
+                    var windowStart = System.nanoTime()
+                    var segSpeed = 0L
 
+                    val localRaf = if (directOutput == null) RandomAccessFile(partFile, "rw") else null
+                    try {
+                        body.byteStream().use { input ->
                             while (isActive) {
+                                if (supportsRange && isRangeRejected()) return@coroutineScope false
                                 val read = input.read(buffer)
                                 if (read == -1) break
                                 if (read == 0) continue
@@ -363,8 +471,12 @@ class SegmentedDownloadEngine(
                                     ?: break
 
                                 try {
-                                    raf.seek(reservation.offset)
-                                    raf.write(buffer, 0, reservation.length)
+                                    if (directOutput != null) {
+                                        directOutput.writeAt(reservation.offset, buffer, reservation.length)
+                                    } else {
+                                        localRaf!!.seek(reservation.offset)
+                                        localRaf.write(buffer, 0, reservation.length)
+                                    }
                                 } catch (io: IOException) {
                                     coordinator.rollbackWrite(liveSeg.id, reservation.length)
                                     throw io
@@ -384,6 +496,8 @@ class SegmentedDownloadEngine(
                                 if (reservation.reachedEnd) break
                             }
                         }
+                    } finally {
+                        runCatching { localRaf?.close() }
                     }
                 }
 
@@ -417,7 +531,7 @@ class SegmentedDownloadEngine(
     }
 
     companion object {
-        private const val BUFFER_SIZE = 32 * 1024 // 32 KB
+        private const val BUFFER_SIZE = 128 * 1024 // 128 KB (4x fewer syscalls on large downloads)
         private const val MAX_RETRIES = 4
         private const val PROGRESS_INTERVAL_MS = 220L
 

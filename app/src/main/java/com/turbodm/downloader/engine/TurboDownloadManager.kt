@@ -36,7 +36,11 @@ class TurboDownloadManager(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val probe = HttpProbe(client)
-    private val segmentedEngine = SegmentedDownloadEngine(client, probe)
+    private val segmentedEngine = SegmentedDownloadEngine(
+        client = client,
+        probe = probe,
+        directOutputProvider = MediaStoreExporter.createDirectOutputProvider(context)
+    )
     private val hlsEngine = HlsDownloadEngine(
         client = client,
         chunkRemuxer = { chunkFiles, dir, desiredMp4Name, estimatedDurationUs, onProgress ->
@@ -587,14 +591,15 @@ class TurboDownloadManager(
 
             if (result.status == DownloadStatus.COMPLETED) {
                 val finalTask = if (result.exportedUri != null) {
-                    result
+                    result.copy(mergeProgress = 100, mergeStage = null)
                 } else {
                     var lastPct = -1
                     applyProgress(
                         result.copy(
                             status = DownloadStatus.MERGING,
                             speedBytesPerSec = 0L,
-                            mergeProgress = 0
+                            mergeProgress = 0,
+                            mergeStage = "Saving to Downloads"
                         )
                     )
                     val exportedUri = runCatching {
@@ -605,16 +610,17 @@ class TurboDownloadManager(
                                     result.copy(
                                         status = DownloadStatus.MERGING,
                                         speedBytesPerSec = 0L,
-                                        mergeProgress = pct
+                                        mergeProgress = pct,
+                                        mergeStage = "Saving to Downloads"
                                     )
                                 )
                             }
                         }
                     }.getOrNull()
                     if (exportedUri != null) {
-                        result.copy(exportedUri = exportedUri, mergeProgress = 100)
+                        result.copy(exportedUri = exportedUri, mergeProgress = 100, mergeStage = null)
                     } else {
-                        result.copy(mergeProgress = 100)
+                        result.copy(mergeProgress = 100, mergeStage = null)
                     }
                 }
                 applyProgress(finalTask, forcePersist = true)

@@ -97,13 +97,22 @@ class TimestampNormalizer(
 
 /**
  * Pure Kotlin read-only virtual stream presenting an ordered list of HLS `.chunk` files as one
- * contiguous seekable byte range, avoiding a full intermediate `.ts` file concatenation copy.
+ * contiguous seekable byte range with a sliding read-ahead cache, eliminating hundreds of
+ * thousands of unbuffered `seek` + `read` syscalls when Android's `MediaExtractor` reads small
+ * MPEG-TS packets.
  */
-class ConcatenatedFileReader(files: List<File>) : Closeable {
+class ConcatenatedFileReader(
+    files: List<File>,
+    readAheadBytes: Int = DEFAULT_READ_AHEAD_BYTES
+) : Closeable {
 
     private val validFiles: List<File> = files.filter { it.exists() && it.length() > 0L }
     private val prefixSums: LongArray
     val totalSize: Long
+
+    private val cache = ByteArray(readAheadBytes.coerceAtLeast(4096))
+    private var cacheStart: Long = -1L
+    private var cacheLen: Int = 0
 
     private var openIndex: Int = -1
     private var openRaf: RandomAccessFile? = null
@@ -124,6 +133,39 @@ class ConcatenatedFileReader(files: List<File>) : Closeable {
         if (size <= 0) return 0
         if (position < 0L || position >= totalSize) return -1
 
+        val clamped = minOf(size.toLong(), totalSize - position).toInt()
+        // Large reads (>= cache size) bypass cache to avoid redundant double-copying.
+        if (clamped >= cache.size) {
+            return readRawAt(position, buffer, offset, clamped)
+        }
+
+        var curPos = position
+        var dstOffset = offset
+        var remaining = clamped
+        var totalRead = 0
+
+        while (remaining > 0) {
+            val cacheEnd = cacheStart + cacheLen
+            if (cacheStart >= 0L && curPos >= cacheStart && curPos < cacheEnd) {
+                val srcOff = (curPos - cacheStart).toInt()
+                val avail = (cacheEnd - curPos).toInt().coerceAtMost(remaining)
+                System.arraycopy(cache, srcOff, buffer, dstOffset, avail)
+                curPos += avail
+                dstOffset += avail
+                remaining -= avail
+                totalRead += avail
+            } else {
+                val filled = readRawAt(curPos, cache, 0, cache.size)
+                if (filled <= 0) break
+                cacheStart = curPos
+                cacheLen = filled
+            }
+        }
+
+        return if (totalRead == 0) -1 else totalRead
+    }
+
+    private fun readRawAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
         var curPos = position
         var remaining = minOf(size.toLong(), totalSize - position).toInt()
         var dstOffset = offset
@@ -179,6 +221,12 @@ class ConcatenatedFileReader(files: List<File>) : Closeable {
         runCatching { openRaf?.close() }
         openRaf = null
         openIndex = -1
+        cacheStart = -1L
+        cacheLen = 0
+    }
+
+    companion object {
+        const val DEFAULT_READ_AHEAD_BYTES = 1024 * 1024 // 1 MB
     }
 }
 
@@ -354,7 +402,7 @@ object TsToMp4Remuxer {
             activeMuxer.start()
             muxerStarted = true
 
-            val buffer = ByteBuffer.allocate(maxBufSize.coerceAtMost(MAX_BUFFER_SIZE))
+            val buffer = ByteBuffer.allocateDirect(maxBufSize.coerceAtMost(MAX_BUFFER_SIZE))
             val info = MediaCodec.BufferInfo()
             var writtenSamples = 0L
             var seenFirstVideoKeyframe = false

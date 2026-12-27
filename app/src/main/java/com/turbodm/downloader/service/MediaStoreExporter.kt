@@ -8,13 +8,23 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import androidx.core.content.FileProvider
 import com.turbodm.downloader.data.DownloadTask
+import com.turbodm.downloader.engine.DirectDownloadOutput
+import com.turbodm.downloader.engine.DirectOutputProvider
 import java.io.File
+import java.io.FileDescriptor
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
 
 object MediaStoreExporter {
 
     private const val SUBFOLDER = "TurboDM"
+    private const val TRANSFER_CHUNK_BYTES = 4L * 1024L * 1024L // 4 MB
 
     fun getWorkingDownloadDir(context: Context): File {
         val base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
@@ -27,6 +37,102 @@ object MediaStoreExporter {
         val uri: Uri,
         val displayName: String
     )
+
+    private fun pwriteAll(fd: FileDescriptor, buffer: ByteArray, length: Int, fileOffset: Long) {
+        var written = 0
+        while (written < length) {
+            try {
+                val n = Os.pwrite(fd, buffer, written, length - written, fileOffset + written)
+                if (n <= 0) throw IOException("Short write at offset ${fileOffset + written}")
+                written += n
+            } catch (e: ErrnoException) {
+                if (e.errno == OsConstants.EINTR) continue
+                throw IOException("Storage write failed: ${e.message}", e)
+            }
+        }
+    }
+
+    /**
+     * Provides direct positioned-write outputs into public `Downloads/TurboDM/` via `MediaStore`
+     * + `Os.pwrite` on Android 10+ so completing multi-gigabyte multi-part downloads is instant
+     * (`IS_PENDING = 0`, zero bytes copied!).
+     */
+    fun createDirectOutputProvider(context: Context): DirectOutputProvider? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val appContext = context.applicationContext
+        return object : DirectOutputProvider {
+            override fun exists(uriString: String): Boolean {
+                val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return false
+                if (uri.scheme != "content") return false
+                return runCatching {
+                    appContext.contentResolver.query(
+                        uri,
+                        arrayOf(MediaStore.Downloads._ID),
+                        null,
+                        null,
+                        null
+                    )?.use { it.moveToFirst() } ?: false
+                }.getOrDefault(false)
+            }
+
+            override fun create(fileName: String, mimeType: String, totalBytes: Long): DirectDownloadOutput? {
+                val pending = createPendingDownload(appContext, fileName, mimeType) ?: return null
+                return open(pending.uri.toString(), pending.displayName) ?: run {
+                    abortPendingDownload(appContext, pending.uri)
+                    null
+                }
+            }
+
+            override fun open(uriString: String, fileName: String): DirectDownloadOutput? {
+                val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return null
+                val pfd = runCatching {
+                    appContext.contentResolver.openFileDescriptor(uri, "rw")
+                }.getOrNull() ?: return null
+                val fd = pfd.fileDescriptor
+                return object : DirectDownloadOutput {
+                    override val uriString: String = uri.toString()
+                    override val fileName: String = fileName
+
+                    override fun preallocate(totalBytes: Long) {
+                        if (totalBytes <= 0L) return
+                        try {
+                            Os.ftruncate(fd, totalBytes)
+                        } catch (e: ErrnoException) {
+                            throw IOException("Failed to preallocate storage: ${e.message}", e)
+                        }
+                    }
+
+                    override fun truncateToZero() {
+                        try {
+                            Os.ftruncate(fd, 0L)
+                        } catch (e: ErrnoException) {
+                            throw IOException("Failed to truncate storage: ${e.message}", e)
+                        }
+                    }
+
+                    override fun writeAt(offset: Long, buffer: ByteArray, length: Int) {
+                        pwriteAll(fd, buffer, length, offset)
+                    }
+
+                    override fun currentSize(): Long = runCatching { Os.fstat(fd).st_size }.getOrDefault(-1L)
+
+                    override fun close() {
+                        runCatching { pfd.close() }
+                    }
+                }
+            }
+
+            override fun finalize(uriString: String): Long {
+                val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return -1L
+                return finalizePendingDownload(appContext, uri)
+            }
+
+            override fun abort(uriString: String) {
+                val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return
+                abortPendingDownload(appContext, uri)
+            }
+        }
+    }
 
     fun createPendingDownload(context: Context, fileName: String, mimeType: String): PendingDownload? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
@@ -85,6 +191,61 @@ object MediaStoreExporter {
         }.getOrDefault(-1L)
     }
 
+    private fun copyFileFast(
+        source: File,
+        outStream: FileOutputStream,
+        totalBytes: Long,
+        onProgress: ((Int) -> Unit)?
+    ): Long {
+        var copiedBytes = 0L
+        var lastPct = -1
+        val channelCopied = runCatching {
+            FileInputStream(source).use { fis ->
+                val inCh = fis.channel
+                val outCh = outStream.channel
+                var pos = 0L
+                while (pos < totalBytes) {
+                    val step = minOf(TRANSFER_CHUNK_BYTES, totalBytes - pos)
+                    val transferred = inCh.transferTo(pos, step, outCh)
+                    if (transferred <= 0L) break
+                    pos += transferred
+                    if (onProgress != null && totalBytes > 0L) {
+                        val pct = ((pos * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                        if (pct != lastPct) {
+                            lastPct = pct
+                            onProgress(pct)
+                        }
+                    }
+                }
+                pos
+            }
+        }.getOrDefault(0L)
+
+        if (channelCopied == totalBytes) return channelCopied
+
+        // Fallback buffered stream if FileChannel.transferTo wasn't fully supported on this fd.
+        copiedBytes = 0L
+        lastPct = -1
+        outStream.channel.position(0L)
+        val buf = ByteArray(1024 * 1024) // 1 MB
+        source.inputStream().use { input ->
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                outStream.write(buf, 0, read)
+                copiedBytes += read
+                if (onProgress != null && totalBytes > 0L) {
+                    val pct = ((copiedBytes * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                    if (pct != lastPct) {
+                        lastPct = pct
+                        onProgress(pct)
+                    }
+                }
+            }
+        }
+        return copiedBytes
+    }
+
     /**
      * Publishes a completed file into the user-visible public Downloads/TurboDM folder
      * via MediaStore on Android 10+ so videos and files appear in Files/Gallery apps.
@@ -105,20 +266,29 @@ object MediaStoreExporter {
                 val pending = createPendingDownload(context, task.fileName, task.mimeType) ?: return null
                 val uri = pending.uri
                 var copiedBytes = 0L
-                val buf = ByteArray(512 * 1024)
-                var lastPct = -1
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    source.inputStream().use { input ->
-                        while (true) {
-                            val read = input.read(buf)
-                            if (read <= 0) break
-                            out.write(buf, 0, read)
-                            copiedBytes += read
-                            if (onProgress != null && totalBytes > 0L) {
-                                val pct = ((copiedBytes * 100L) / totalBytes).toInt().coerceIn(0, 99)
-                                if (pct != lastPct) {
-                                    lastPct = pct
-                                    onProgress(pct)
+                val pfd = context.contentResolver.openFileDescriptor(uri, "rw")
+                if (pfd != null) {
+                    pfd.use {
+                        FileOutputStream(it.fileDescriptor).use { out ->
+                            copiedBytes = copyFileFast(source, out, totalBytes, onProgress)
+                        }
+                    }
+                } else {
+                    val buf = ByteArray(1024 * 1024)
+                    var lastPct = -1
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        source.inputStream().use { input ->
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                out.write(buf, 0, read)
+                                copiedBytes += read
+                                if (onProgress != null && totalBytes > 0L) {
+                                    val pct = ((copiedBytes * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                                    if (pct != lastPct) {
+                                        lastPct = pct
+                                        onProgress(pct)
+                                    }
                                 }
                             }
                         }
@@ -140,28 +310,12 @@ object MediaStoreExporter {
                 if (!publicDir.exists()) publicDir.mkdirs()
                 val dest = File(publicDir, task.fileName)
                 if (dest.absolutePath != source.absolutePath) {
-                    val buf = ByteArray(512 * 1024)
                     var copiedBytes = 0L
-                    var lastPct = -1
-                    source.inputStream().use { input ->
-                        dest.outputStream().use { out ->
-                            while (true) {
-                                val read = input.read(buf)
-                                if (read <= 0) break
-                                out.write(buf, 0, read)
-                                copiedBytes += read
-                                if (onProgress != null && totalBytes > 0L) {
-                                    val pct = ((copiedBytes * 100L) / totalBytes).toInt().coerceIn(0, 99)
-                                    if (pct != lastPct) {
-                                        lastPct = pct
-                                        onProgress(pct)
-                                    }
-                                }
-                            }
-                        }
+                    FileOutputStream(dest).use { out ->
+                        copiedBytes = copyFileFast(source, out, totalBytes, onProgress)
                     }
                     onProgress?.invoke(100)
-                    if (dest.exists() && dest.length() == totalBytes) {
+                    if (dest.exists() && copiedBytes == totalBytes) {
                         runCatching { source.delete() }
                     }
                 }

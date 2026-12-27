@@ -357,6 +357,8 @@ class HlsDownloadEngine(
             // Fast path: 1-pass direct chunk -> MP4 remux (skips intermediate .ts concatenation AND
             // writes directly into public Downloads/TurboDM via MediaStore fd on Android 10+).
             if (chunkRemuxer != null && outputExt == "ts") {
+                task = task.copy(status = DownloadStatus.MERGING, mergeProgress = 0, mergeStage = "Remuxing MP4")
+                onProgress(task)
                 var lastPct = -1
                 val remuxResult = runCatching {
                     chunkRemuxer.invoke(
@@ -368,7 +370,11 @@ class HlsDownloadEngine(
                         val clamped = pct.coerceIn(0, 99)
                         if (clamped != lastPct) {
                             lastPct = clamped
-                            task = task.copy(status = DownloadStatus.MERGING, mergeProgress = clamped)
+                            task = task.copy(
+                                status = DownloadStatus.MERGING,
+                                mergeProgress = clamped,
+                                mergeStage = "Remuxing MP4"
+                            )
                             onProgress(task)
                         }
                     }
@@ -385,6 +391,8 @@ class HlsDownloadEngine(
 
             if (!remuxedDirectly) {
                 // Concatenate chunks using a 256 KB buffer (used for fMP4 HLS or rare TS remux fallback).
+                task = task.copy(status = DownloadStatus.MERGING, mergeProgress = 0, mergeStage = "Joining chunks")
+                onProgress(task)
                 val desiredRawName = if (outputExt == "ts" && remuxer != null) {
                     FormatUtils.sanitizeFileName("$desiredMp4Base.ts")
                 } else {
@@ -416,7 +424,11 @@ class HlsDownloadEngine(
                         val pct = (((idx + 1) * 100L) / totalSegCount).toInt().coerceIn(0, 99)
                         if (pct != lastPct) {
                             lastPct = pct
-                            task = task.copy(status = DownloadStatus.MERGING, mergeProgress = pct)
+                            task = task.copy(
+                                status = DownloadStatus.MERGING,
+                                mergeProgress = pct,
+                                mergeStage = "Joining chunks"
+                            )
                             onProgress(task)
                         }
                     }

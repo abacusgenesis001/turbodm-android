@@ -304,6 +304,96 @@ class SegmentedDownloadEngineTest {
     }
 
     @Test
+    fun segmentedDownload_writesDirectlyToProviderWithInstantFinalize() = runTest {
+        val publicFile = File(tempDir, "public_direct_movie.mp4")
+        val fakeUri = "content://media/external/downloads/42"
+        val preallocCalls = AtomicInteger(0)
+        val finalizeCalls = AtomicInteger(0)
+        val writeLock = Any()
+
+        val provider = object : com.turbodm.downloader.engine.DirectOutputProvider {
+            override fun exists(uriString: String): Boolean = uriString == fakeUri && publicFile.exists()
+
+            override fun create(
+                fileName: String,
+                mimeType: String,
+                totalBytes: Long
+            ): com.turbodm.downloader.engine.DirectDownloadOutput {
+                publicFile.writeBytes(ByteArray(0))
+                return open(fakeUri, fileName)!!
+            }
+
+            override fun open(
+                uriString: String,
+                fileName: String
+            ): com.turbodm.downloader.engine.DirectDownloadOutput? {
+                if (uriString != fakeUri) return null
+                val raf = java.io.RandomAccessFile(publicFile, "rw")
+                return object : com.turbodm.downloader.engine.DirectDownloadOutput {
+                    override val uriString: String = fakeUri
+                    override val fileName: String = fileName
+
+                    override fun preallocate(totalBytes: Long) {
+                        preallocCalls.incrementAndGet()
+                        synchronized(writeLock) { raf.setLength(totalBytes) }
+                    }
+
+                    override fun truncateToZero() {
+                        synchronized(writeLock) { raf.setLength(0L) }
+                    }
+
+                    override fun writeAt(offset: Long, buffer: ByteArray, length: Int) {
+                        synchronized(writeLock) {
+                            raf.seek(offset)
+                            raf.write(buffer, 0, length)
+                        }
+                    }
+
+                    override fun currentSize(): Long = synchronized(writeLock) { raf.length() }
+
+                    override fun close() = raf.close()
+                }
+            }
+
+            override fun finalize(uriString: String): Long {
+                finalizeCalls.incrementAndGet()
+                return publicFile.length()
+            }
+
+            override fun abort(uriString: String) {
+                publicFile.delete()
+            }
+        }
+
+        val engine = SegmentedDownloadEngine(
+            client = OkHttpClient.Builder()
+                .dispatcher(okhttp3.Dispatcher().apply {
+                    maxRequests = 64
+                    maxRequestsPerHost = 16
+                })
+                .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+                .build(),
+            directOutputProvider = provider
+        )
+        val task = DownloadTask(
+            url = "http://127.0.0.1:$port/ranged/video.bin",
+            fileName = "direct_movie.mp4",
+            saveDir = tempDir.absolutePath,
+            maxConnections = 8
+        )
+
+        val result = engine.download(task) {}
+        assertEquals(DownloadStatus.COMPLETED, result.status)
+        assertEquals(fakeUri, result.exportedUri)
+        assertEquals(1, preallocCalls.get())
+        assertEquals(1, finalizeCalls.get())
+        assertEquals(payload.size.toLong(), result.downloadedBytes)
+        assertEquals(sha256(payload), sha256(publicFile.readBytes()))
+        assertTrue(!File(tempDir, "direct_movie.mp4.turbodm.part").exists())
+        assertTrue(!File(tempDir, "direct_movie.mp4").exists())
+    }
+
+    @Test
     fun taskRepository_persistsSegmentsAndNormalizesInFlightStatusToPaused() {
         val store = File(tempDir, "queue.json")
         val repo = TaskRepository(store)

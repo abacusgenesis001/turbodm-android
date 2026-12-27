@@ -165,4 +165,43 @@ class TsToMp4RemuxerTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun concatenatedFileReader_servesSmallSequentialReadsAndLargeBypassReadsFromCache() {
+        val dir = Files.createTempDirectory("turbodm_cache_test").toFile()
+        try {
+            val expected = ByteArray(10_000) { idx -> (idx * 31 + 7).toByte() }
+            val chunk1 = File(dir, "seg_0.chunk").apply { writeBytes(expected.copyOfRange(0, 3_333)) }
+            val chunk2 = File(dir, "seg_1.chunk").apply { writeBytes(expected.copyOfRange(3_333, 7_111)) }
+            val chunk3 = File(dir, "seg_2.chunk").apply { writeBytes(expected.copyOfRange(7_111, 10_000)) }
+
+            ConcatenatedFileReader(listOf(chunk1, chunk2, chunk3), readAheadBytes = 4096).use { reader ->
+                assertEquals(10_000L, reader.totalSize)
+
+                // Simulate MediaExtractor reading 188-byte MPEG-TS packets sequentially.
+                val reconstructed = ByteArray(10_000)
+                val packet = ByteArray(188)
+                var pos = 0
+                while (pos < expected.size) {
+                    val n = reader.readAt(pos.toLong(), packet, 0, packet.size)
+                    assertTrue(n > 0)
+                    System.arraycopy(packet, 0, reconstructed, pos, n)
+                    pos += n
+                }
+                assertArrayEquals(expected, reconstructed)
+
+                // Backward seek inside current cache window
+                val small = ByteArray(256)
+                assertEquals(256, reader.readAt(9_200L, small, 0, 256))
+                assertArrayEquals(expected.copyOfRange(9_200, 9_456), small)
+
+                // Large read exceeding readAheadBytes (bypasses cache)
+                val big = ByteArray(6_000)
+                assertEquals(6_000, reader.readAt(1_500L, big, 0, 6_000))
+                assertArrayEquals(expected.copyOfRange(1_500, 7_500), big)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
